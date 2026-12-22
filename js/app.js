@@ -788,8 +788,11 @@ create table if not exists public.el_tranco_settings (
 );
 alter table public.el_tranco_bookings enable row level security;
 alter table public.el_tranco_settings enable row level security;
-create policy "equipo_all_bookings" on public.el_tranco_bookings for all using (true) with check (true);
-create policy "equipo_all_settings" on public.el_tranco_settings for all using (true) with check (true);`;
+create policy "equipo_all_bookings" on public.el_tranco_bookings for all to anon, authenticated using (true) with check (true);
+create policy "equipo_all_settings" on public.el_tranco_settings for all to anon, authenticated using (true) with check (true);
+grant usage on schema public to anon, authenticated;
+grant select, insert, update, delete on public.el_tranco_bookings to anon, authenticated;
+grant select, insert, update, delete on public.el_tranco_settings to anon, authenticated;`;
 
   mainEl.innerHTML = `
     <h2 class="section-title">Equipo y Modo Sin Internet</h2>

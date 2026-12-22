@@ -11,6 +11,7 @@ const LS_FALLBACK_BOOKINGS = 'el_tranco_bookings_v1';
 const LS_FALLBACK_META = 'el_tranco_meta_v1';
 
 let dbInstance = null;
+let openPromise = null;
 
 function generateId() {
   if (typeof crypto !== 'undefined' && crypto.randomUUID) {
@@ -30,10 +31,17 @@ export function getGuestFullName(booking) {
   return `${fn} ${ln}`.trim();
 }
 
-export function openDatabase() {
+export function openDatabase(forceReopen = false) {
+  if (forceReopen && dbInstance) {
+    try { dbInstance.close(); } catch {}
+    dbInstance = null;
+  }
   if (dbInstance) return Promise.resolve(dbInstance);
-  return new Promise((resolve) => {
+  if (openPromise && !forceReopen) return openPromise;
+
+  openPromise = new Promise((resolve) => {
     if (typeof indexedDB === 'undefined') {
+      openPromise = null;
       resolve(null);
       return;
     }
@@ -51,64 +59,111 @@ export function openDatabase() {
       }
     };
     req.onsuccess = () => {
-      dbInstance = req.result;
+      const db = req.result;
+      db.onclose = () => {
+        if (dbInstance === db) dbInstance = null;
+      };
+      db.onversionchange = () => {
+        try { db.close(); } catch {}
+        if (dbInstance === db) dbInstance = null;
+      };
+      dbInstance = db;
+      openPromise = null;
       resolve(dbInstance);
     };
     req.onerror = () => {
+      openPromise = null;
+      resolve(null);
+    };
+    req.onblocked = () => {
+      openPromise = null;
       resolve(null);
     };
   });
+  return openPromise;
+}
+
+async function withStoreTransaction(storeName, mode, runner, fallbackFn) {
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const db = await openDatabase(attempt > 0);
+    if (!db) return fallbackFn();
+    try {
+      return await new Promise((resolve, reject) => {
+        const tx = db.transaction(storeName, mode);
+        const store = tx.objectStore(storeName);
+        let resultVal;
+        const maybeReq = runner(store, (val) => { resultVal = val; });
+        tx.oncomplete = () => resolve(resultVal);
+        tx.onerror = () => reject(tx.error);
+        tx.onabort = () => reject(tx.error || new Error('Transacción abortada'));
+        if (maybeReq && typeof maybeReq === 'object' && 'onsuccess' in maybeReq) {
+          maybeReq.onsuccess = () => { resultVal = maybeReq.result; };
+        }
+      });
+    } catch (err) {
+      const msg = String(err?.message || err || '');
+      const isClosing = err?.name === 'InvalidStateError' || msg.includes('closing') || msg.includes('closed');
+      if (isClosing && attempt === 0) {
+        dbInstance = null;
+        continue;
+      }
+      console.warn('Fallo IndexedDB, usando respaldo localStorage:', err);
+      return fallbackFn();
+    }
+  }
+  return fallbackFn();
 }
 
 async function idbGetAll(storeName) {
-  const db = await openDatabase();
-  if (!db) {
-    const raw = localStorage.getItem(storeName === STORE_BOOKINGS ? LS_FALLBACK_BOOKINGS : LS_FALLBACK_META);
-    return raw ? JSON.parse(raw) : [];
-  }
-  return new Promise((resolve, reject) => {
-    const tx = db.transaction(storeName, 'readonly');
-    const store = tx.objectStore(storeName);
-    const req = store.getAll();
-    req.onsuccess = () => resolve(req.result || []);
-    req.onerror = () => reject(req.error);
-  });
+  return withStoreTransaction(
+    storeName,
+    'readonly',
+    (store) => store.getAll(),
+    () => {
+      const raw = localStorage.getItem(storeName === STORE_BOOKINGS ? LS_FALLBACK_BOOKINGS : LS_FALLBACK_META);
+      return raw ? JSON.parse(raw) : [];
+    }
+  );
 }
 
 async function idbPut(storeName, item) {
-  const db = await openDatabase();
-  if (!db) {
-    const lsKey = storeName === STORE_BOOKINGS ? LS_FALLBACK_BOOKINGS : LS_FALLBACK_META;
-    const keyField = storeName === STORE_BOOKINGS ? 'id' : 'key';
-    const items = JSON.parse(localStorage.getItem(lsKey) || '[]');
-    const idx = items.findIndex(x => x[keyField] === item[keyField]);
-    if (idx >= 0) items[idx] = item;
-    else items.push(item);
-    localStorage.setItem(lsKey, JSON.stringify(items));
-    return item;
-  }
-  return new Promise((resolve, reject) => {
-    const tx = db.transaction(storeName, 'readwrite');
-    tx.objectStore(storeName).put(item);
-    tx.oncomplete = () => resolve(item);
-    tx.onerror = () => reject(tx.error);
-  });
+  return withStoreTransaction(
+    storeName,
+    'readwrite',
+    (store, setResult) => {
+      store.put(item);
+      setResult(item);
+    },
+    () => {
+      const lsKey = storeName === STORE_BOOKINGS ? LS_FALLBACK_BOOKINGS : LS_FALLBACK_META;
+      const keyField = storeName === STORE_BOOKINGS ? 'id' : 'key';
+      const items = JSON.parse(localStorage.getItem(lsKey) || '[]');
+      const idx = items.findIndex(x => x[keyField] === item[keyField]);
+      if (idx >= 0) items[idx] = item;
+      else items.push(item);
+      localStorage.setItem(lsKey, JSON.stringify(items));
+      return item;
+    }
+  );
 }
 
 async function idbPutMany(storeName, items) {
   if (!items.length) return;
-  const db = await openDatabase();
-  if (!db) {
-    for (const item of items) await idbPut(storeName, item);
-    return;
-  }
-  return new Promise((resolve, reject) => {
-    const tx = db.transaction(storeName, 'readwrite');
-    const store = tx.objectStore(storeName);
-    for (const item of items) store.put(item);
-    tx.oncomplete = () => resolve();
-    tx.onerror = () => reject(tx.error);
-  });
+  return withStoreTransaction(
+    storeName,
+    'readwrite',
+    (store) => {
+      for (const item of items) store.put(item);
+    },
+    () => {
+      const lsKey = storeName === STORE_BOOKINGS ? LS_FALLBACK_BOOKINGS : LS_FALLBACK_META;
+      const keyField = storeName === STORE_BOOKINGS ? 'id' : 'key';
+      const existing = JSON.parse(localStorage.getItem(lsKey) || '[]');
+      const map = new Map(existing.map(x => [x[keyField], x]));
+      for (const item of items) map.set(item[keyField], item);
+      localStorage.setItem(lsKey, JSON.stringify([...map.values()]));
+    }
+  );
 }
 
 async function getMetaValue(key, defaultValue) {

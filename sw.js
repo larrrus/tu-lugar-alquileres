@@ -1,4 +1,4 @@
-const CACHE_NAME = 'el-tranco-pwa-v7';
+const CACHE_NAME = 'el-tranco-pwa-v9';
 const ASSETS_TO_CACHE = [
   './',
   './index.html',
