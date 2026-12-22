@@ -1,0 +1,436 @@
+import { DEFAULT_SYNC_CONFIG, MAX_GUESTS_PER_HOUSE, HOUSE_MAP } from './constants.js';
+import { addDaysISO, rangesOverlap } from './dates.js';
+import { createDefaultPricingConfig } from './pricing.js';
+
+const DB_NAME = 'el_tranco_alquileres_db';
+const DB_VERSION = 1;
+const STORE_BOOKINGS = 'bookings';
+const STORE_META = 'meta';
+
+const LS_FALLBACK_BOOKINGS = 'el_tranco_bookings_v1';
+const LS_FALLBACK_META = 'el_tranco_meta_v1';
+
+let dbInstance = null;
+
+function generateId() {
+  if (typeof crypto !== 'undefined' && crypto.randomUUID) {
+    return crypto.randomUUID();
+  }
+  return 'id-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 9);
+}
+
+/**
+ * Obtiene el nombre y apellido unificado (compatible con registros previos).
+ */
+export function getGuestFullName(booking) {
+  if (!booking) return '';
+  if (booking.guestName) return booking.guestName.trim();
+  const fn = booking.primaryGuest?.firstName || '';
+  const ln = booking.primaryGuest?.lastName || '';
+  return `${fn} ${ln}`.trim();
+}
+
+export function openDatabase() {
+  if (dbInstance) return Promise.resolve(dbInstance);
+  return new Promise((resolve) => {
+    if (typeof indexedDB === 'undefined') {
+      resolve(null);
+      return;
+    }
+    const req = indexedDB.open(DB_NAME, DB_VERSION);
+    req.onupgradeneeded = (e) => {
+      const db = e.target.result;
+      if (!db.objectStoreNames.contains(STORE_BOOKINGS)) {
+        const store = db.createObjectStore(STORE_BOOKINGS, { keyPath: 'id' });
+        store.createIndex('houseId', 'houseId', { unique: false });
+        store.createIndex('checkIn', 'checkIn', { unique: false });
+        store.createIndex('syncStatus', 'syncStatus', { unique: false });
+      }
+      if (!db.objectStoreNames.contains(STORE_META)) {
+        db.createObjectStore(STORE_META, { keyPath: 'key' });
+      }
+    };
+    req.onsuccess = () => {
+      dbInstance = req.result;
+      resolve(dbInstance);
+    };
+    req.onerror = () => {
+      resolve(null);
+    };
+  });
+}
+
+async function idbGetAll(storeName) {
+  const db = await openDatabase();
+  if (!db) {
+    const raw = localStorage.getItem(storeName === STORE_BOOKINGS ? LS_FALLBACK_BOOKINGS : LS_FALLBACK_META);
+    return raw ? JSON.parse(raw) : [];
+  }
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(storeName, 'readonly');
+    const store = tx.objectStore(storeName);
+    const req = store.getAll();
+    req.onsuccess = () => resolve(req.result || []);
+    req.onerror = () => reject(req.error);
+  });
+}
+
+async function idbPut(storeName, item) {
+  const db = await openDatabase();
+  if (!db) {
+    const lsKey = storeName === STORE_BOOKINGS ? LS_FALLBACK_BOOKINGS : LS_FALLBACK_META;
+    const keyField = storeName === STORE_BOOKINGS ? 'id' : 'key';
+    const items = JSON.parse(localStorage.getItem(lsKey) || '[]');
+    const idx = items.findIndex(x => x[keyField] === item[keyField]);
+    if (idx >= 0) items[idx] = item;
+    else items.push(item);
+    localStorage.setItem(lsKey, JSON.stringify(items));
+    return item;
+  }
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(storeName, 'readwrite');
+    tx.objectStore(storeName).put(item);
+    tx.oncomplete = () => resolve(item);
+    tx.onerror = () => reject(tx.error);
+  });
+}
+
+async function idbPutMany(storeName, items) {
+  if (!items.length) return;
+  const db = await openDatabase();
+  if (!db) {
+    for (const item of items) await idbPut(storeName, item);
+    return;
+  }
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(storeName, 'readwrite');
+    const store = tx.objectStore(storeName);
+    for (const item of items) store.put(item);
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error);
+  });
+}
+
+async function getMetaValue(key, defaultValue) {
+  const all = await idbGetAll(STORE_META);
+  const found = all.find(m => m.key === key);
+  return found ? found.value : defaultValue;
+}
+
+async function setMetaValue(key, value) {
+  await idbPut(STORE_META, { key, value, updatedAt: new Date().toISOString() });
+}
+
+export async function getOperatorName() {
+  return await getMetaValue('operatorName', 'Equipo El Tranco');
+}
+
+export async function setOperatorName(name) {
+  await setMetaValue('operatorName', (name || '').trim() || 'Equipo El Tranco');
+}
+
+export async function getPricingConfig() {
+  const saved = await getMetaValue('pricingConfig', null);
+  const def = createDefaultPricingConfig();
+  if (!saved) return def;
+  return {
+    ...def,
+    ...saved,
+    houses: { ...def.houses, ...(saved.houses || {}) }
+  };
+}
+
+export async function savePricingConfig(config, markPending = true) {
+  const payload = {
+    ...config,
+    updatedAt: new Date().toISOString(),
+    syncStatus: markPending ? 'pending' : 'synced'
+  };
+  await setMetaValue('pricingConfig', payload);
+  return payload;
+}
+
+export async function getSyncConfig() {
+  const saved = await getMetaValue('syncConfig', null);
+  return {
+    ...DEFAULT_SYNC_CONFIG,
+    ...(saved || {}),
+    supabaseUrl: saved?.supabaseUrl?.trim() || DEFAULT_SYNC_CONFIG.supabaseUrl,
+    supabaseAnonKey: saved?.supabaseAnonKey?.trim() || DEFAULT_SYNC_CONFIG.supabaseAnonKey
+  };
+}
+
+export async function saveSyncConfig(syncConfig) {
+  await setMetaValue('syncConfig', syncConfig);
+}
+
+export async function getAllBookings({ includeDeleted = false } = {}) {
+  const list = await idbGetAll(STORE_BOOKINGS);
+  return list
+    .filter(b => includeDeleted || !b.deleted)
+    .map(b => ({
+      ...b,
+      guestName: getGuestFullName(b)
+    }))
+    .sort((a, b) => (a.checkIn > b.checkIn ? 1 : a.checkIn < b.checkIn ? -1 : 0));
+}
+
+export function validateBooking(booking, existingBookings = []) {
+  const errors = [];
+  if (!HOUSE_MAP[booking.houseId]) {
+    errors.push('Elegí una casa.');
+  }
+  const fullName = (booking.guestName || '').trim();
+  if (!fullName) {
+    errors.push('Escribí el Nombre y Apellido.');
+  }
+  const guestsCount = Number(booking.guestsCount);
+  if (!Number.isInteger(guestsCount) || guestsCount < 1 || guestsCount > MAX_GUESTS_PER_HOUSE) {
+    errors.push(`La cantidad de personas debe ser entre 1 y ${MAX_GUESTS_PER_HOUSE}.`);
+  }
+  if (!booking.checkIn) {
+    errors.push('Elegí la fecha de ingreso (primera noche).');
+  }
+  const nights = Number(booking.nights);
+  if (!Number.isInteger(nights) || nights < 1) {
+    errors.push('La cantidad de noches debe ser al menos 1.');
+  }
+
+  if (booking.checkIn && nights >= 1) {
+    const checkOut = addDaysISO(booking.checkIn, nights);
+    const conflict = existingBookings.find(other => {
+      if (other.id === booking.id || other.deleted) return false;
+      if (other.houseId !== booking.houseId) return false;
+      const otherOut = other.checkOut || addDaysISO(other.checkIn, other.nights);
+      return rangesOverlap(booking.checkIn, checkOut, other.checkIn, otherOut);
+    });
+    if (conflict) {
+      const otherName = getGuestFullName(conflict);
+      errors.push(
+        `Ya está ocupada ${HOUSE_MAP[booking.houseId]?.name} en esas fechas por ${otherName} (${conflict.checkIn} al ${conflict.checkOut}).`
+      );
+    }
+  }
+  return errors;
+}
+
+export async function saveBooking(draft) {
+  const existingAll = await getAllBookings({ includeDeleted: true });
+  const operator = await getOperatorName();
+  const now = new Date().toISOString();
+
+  const existing = draft.id ? existingAll.find(b => b.id === draft.id) : null;
+  const nights = Math.max(1, Math.floor(Number(draft.nights) || 1));
+  const checkOut = addDaysISO(draft.checkIn, nights);
+
+  const normalized = {
+    id: draft.id || generateId(),
+    houseId: draft.houseId,
+    checkIn: draft.checkIn,
+    nights,
+    checkOut,
+    guestsCount: Math.min(MAX_GUESTS_PER_HOUSE, Math.max(1, Math.floor(Number(draft.guestsCount) || 1))),
+    guestName: (draft.guestName || '').trim(),
+    pricing: {
+      totalARS: Math.max(0, Math.round(Number(draft.pricing?.totalARS) || 0)),
+      depositARS: Math.max(0, Math.round(Number(draft.pricing?.depositARS) || 0)),
+      balanceARS: Math.max(0, Math.round(Number(draft.pricing?.balanceARS) || 0)),
+      manualDiscountARS: Math.max(0, Math.round(Number(draft.pricing?.manualDiscountARS) || 0)),
+      dayDiscountPercent: Number(draft.pricing?.dayDiscountPercent || 0),
+      guestDiscountPercent: Number(draft.pricing?.guestDiscountPercent || 0),
+      baseNightlyRate: Number(draft.pricing?.baseNightlyRate || 0)
+    },
+    notes: (draft.notes || '').trim(),
+    createdBy: existing?.createdBy || operator,
+    updatedBy: operator,
+    createdAt: existing?.createdAt || now,
+    updatedAt: now,
+    syncStatus: 'pending',
+    deleted: false
+  };
+
+  const errors = validateBooking(normalized, existingAll);
+  if (errors.length > 0) {
+    const err = new Error(errors.join('\n'));
+    err.validationErrors = errors;
+    throw err;
+  }
+
+  await idbPut(STORE_BOOKINGS, normalized);
+  return normalized;
+}
+
+export async function deleteBooking(id) {
+  const all = await getAllBookings({ includeDeleted: true });
+  const target = all.find(b => b.id === id);
+  if (!target) return;
+  const operator = await getOperatorName();
+  const updated = {
+    ...target,
+    deleted: true,
+    updatedBy: operator,
+    updatedAt: new Date().toISOString(),
+    syncStatus: 'pending'
+  };
+  await idbPut(STORE_BOOKINGS, updated);
+  return updated;
+}
+
+export async function exportBackupBundle() {
+  const bookings = await getAllBookings({ includeDeleted: true });
+  const pricingConfig = await getPricingConfig();
+  const operator = await getOperatorName();
+  return {
+    app: 'el-tranco-alquileres',
+    version: 2,
+    exportedAt: new Date().toISOString(),
+    exportedBy: operator,
+    pricingConfig,
+    bookings
+  };
+}
+
+export async function importBackupBundle(bundle) {
+  if (!bundle || bundle.app !== 'el-tranco-alquileres' || !Array.isArray(bundle.bookings)) {
+    throw new Error('El archivo no es un respaldo válido de El Tranco.');
+  }
+  const localBookings = await getAllBookings({ includeDeleted: true });
+  const localMap = new Map(localBookings.map(b => [b.id, b]));
+  const toSave = [];
+  let added = 0;
+  let updated = 0;
+  let skipped = 0;
+
+  for (const incoming of bundle.bookings) {
+    if (!incoming?.id || !incoming?.updatedAt) continue;
+    const normalized = { ...incoming, guestName: getGuestFullName(incoming), syncStatus: incoming.syncStatus || 'synced' };
+    const current = localMap.get(incoming.id);
+    if (!current) {
+      toSave.push(normalized);
+      added++;
+    } else if (incoming.updatedAt > current.updatedAt) {
+      toSave.push(normalized);
+      updated++;
+    } else {
+      skipped++;
+    }
+  }
+
+  if (toSave.length > 0) {
+    await idbPutMany(STORE_BOOKINGS, toSave);
+  }
+
+  if (bundle.pricingConfig) {
+    const localPricing = await getPricingConfig();
+    if (!localPricing.updatedAt || (bundle.pricingConfig.updatedAt && bundle.pricingConfig.updatedAt > localPricing.updatedAt)) {
+      await savePricingConfig(bundle.pricingConfig, false);
+    }
+  }
+
+  return { added, updated, skipped };
+}
+
+export async function syncWithCloud() {
+  if (typeof navigator !== 'undefined' && !navigator.onLine) {
+    return { ok: false, offline: true, message: 'Sin internet. Los datos quedaron guardados en este dispositivo.' };
+  }
+
+  const syncConfig = await getSyncConfig();
+  const baseUrl = (syncConfig.supabaseUrl || '').trim().replace(/\/+$/, '');
+  const apiKey = (syncConfig.supabaseAnonKey || '').trim();
+
+  if (!baseUrl || !apiKey) {
+    return { ok: false, unconfigured: true, message: 'Nube compartida no configurada.' };
+  }
+
+  const headers = {
+    apikey: apiKey,
+    Authorization: `Bearer ${apiKey}`,
+    'Content-Type': 'application/json',
+    Prefer: 'resolution=merge-duplicates,return=representation'
+  };
+
+  const localAll = await getAllBookings({ includeDeleted: true });
+  const pending = localAll.filter(b => b.syncStatus === 'pending');
+
+  if (pending.length > 0) {
+    const rows = pending.map(b => ({
+      id: b.id,
+      house_id: b.houseId,
+      check_in: b.checkIn,
+      updated_at: b.updatedAt,
+      deleted: !!b.deleted,
+      payload: b
+    }));
+    const pushRes = await fetch(`${baseUrl}/rest/v1/el_tranco_bookings`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify(rows)
+    });
+    if (!pushRes.ok) {
+      const txt = await pushRes.text();
+      throw new Error(`Error al subir (${pushRes.status}): ${txt}`);
+    }
+    const syncedLocal = pending.map(b => ({ ...b, syncStatus: 'synced' }));
+    await idbPutMany(STORE_BOOKINGS, syncedLocal);
+  }
+
+  const pullRes = await fetch(`${baseUrl}/rest/v1/el_tranco_bookings?select=id,updated_at,payload`, {
+    headers: { apikey: apiKey, Authorization: `Bearer ${apiKey}` }
+  });
+  if (!pullRes.ok) {
+    const txt = await pullRes.text();
+    throw new Error(`Error al descargar (${pullRes.status}): ${txt}`);
+  }
+  const remoteRows = await pullRes.json();
+  const refreshedLocal = await getAllBookings({ includeDeleted: true });
+  const localMap = new Map(refreshedLocal.map(b => [b.id, b]));
+  const toMerge = [];
+
+  for (const row of remoteRows) {
+    const remoteBooking = row.payload;
+    if (!remoteBooking?.id) continue;
+    const localBooking = localMap.get(remoteBooking.id);
+    if (!localBooking || (remoteBooking.updatedAt > localBooking.updatedAt)) {
+      toMerge.push({ ...remoteBooking, guestName: getGuestFullName(remoteBooking), syncStatus: 'synced' });
+    }
+  }
+  if (toMerge.length > 0) {
+    await idbPutMany(STORE_BOOKINGS, toMerge);
+  }
+
+  const localPricing = await getPricingConfig();
+  if (localPricing.syncStatus === 'pending') {
+    await fetch(`${baseUrl}/rest/v1/el_tranco_settings`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify([{
+        id: 'pricing_config',
+        updated_at: localPricing.updatedAt || new Date().toISOString(),
+        payload: localPricing
+      }])
+    });
+    await savePricingConfig(localPricing, false);
+  } else {
+    const setRes = await fetch(`${baseUrl}/rest/v1/el_tranco_settings?id=eq.pricing_config&select=payload,updated_at`, {
+      headers: { apikey: apiKey, Authorization: `Bearer ${apiKey}` }
+    });
+    if (setRes.ok) {
+      const setRows = await setRes.json();
+      const remotePricing = setRows?.[0]?.payload;
+      if (remotePricing?.updatedAt && (!localPricing.updatedAt || remotePricing.updatedAt > localPricing.updatedAt)) {
+        await savePricingConfig(remotePricing, false);
+      }
+    }
+  }
+
+  const syncedAt = new Date().toISOString();
+  await saveSyncConfig({ ...syncConfig, lastSyncAt: syncedAt });
+
+  return {
+    ok: true,
+    pushed: pending.length,
+    pulled: toMerge.length,
+    syncedAt
+  };
+}

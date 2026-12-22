@@ -1,0 +1,181 @@
+<!DOCTYPE html>
+<html lang="es-AR">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <title>El Tranco — Alquileres</title>
+  <meta name="description" content="Calendario y reservas de Bajada Poujardieu, Tu lugar y Tu Lugarcito." />
+  <meta name="theme-color" content="#373435" />
+
+  <!-- Tipografías Serif (Lora) y Sans-Serif de alta legibilidad (Atkinson Hyperlegible) -->
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Atkinson+Hyperlegible:wght@400;700&family=Lora:wght@600;700&display=swap" rel="stylesheet" />
+
+  <!-- PWA & iOS Safari -->
+  <link rel="manifest" href="./manifest.webmanifest" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <meta name="apple-mobile-web-app-title" content="El Tranco" />
+  <link rel="apple-touch-icon" href="./assets/apple-touch-icon.png" />
+  <link rel="icon" type="image/png" sizes="192x192" href="./assets/icon-192.png" />
+
+  <link rel="stylesheet" href="./styles.css" />
+</head>
+<body>
+  <div id="app" class="app-shell">
+    <!-- Barra superior (sin botón Reservar en el extremo derecho) -->
+    <header class="topbar">
+      <button id="btn-home-logo" class="brand-btn" type="button" title="Ir a Inicio">
+        <img src="./assets/icon-192.png" alt="El Tranco" class="brand-mini-logo" />
+        <div class="brand-text">
+          <span class="brand-title">EL TRANCO</span>
+          <span class="brand-sub">Alquileres</span>
+        </div>
+      </button>
+
+      <nav class="desktop-nav" aria-label="Menú principal">
+        <button class="nav-tab active" data-view="home" type="button">Inicio</button>
+        <button class="nav-tab" data-view="calendar" type="button">Calendario</button>
+        <button class="nav-tab" data-view="calculator" type="button">Precios</button>
+        <button class="nav-tab" data-view="database" type="button">Reservas</button>
+        <button class="nav-tab" data-view="sync" type="button">Equipo</button>
+      </nav>
+
+      <div class="topbar-right">
+        <div id="connection-pill" class="status-pill online">
+          <span class="status-dot"></span>
+          <span id="connection-label">En línea</span>
+        </div>
+      </div>
+    </header>
+
+    <!-- Contenido principal -->
+    <main id="main-content" class="main-content"></main>
+
+    <!-- Navegación inferior para Android / iPhone -->
+    <nav class="mobile-bottom-nav" aria-label="Menú móvil">
+      <button class="mobile-nav-btn active" data-view="home" type="button">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 10.5 12 3l9 7.5V21h-6v-6H9v6H3V10.5z"/></svg>
+        <span>Inicio</span>
+      </button>
+      <button class="mobile-nav-btn" data-view="calendar" type="button">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M7 2v2H4v18h16V4h-3V2h-2v2H9V2H7zm11 6v12H6V8h12z"/></svg>
+        <span>Calendario</span>
+      </button>
+      <button class="mobile-nav-btn" data-view="calculator" type="button">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 3h14v18H5V3zm2 2v4h10V5H7zm0 6v2h2v-2H7zm4 0v2h2v-2h-2zm4 0v2h2v-2h-2zm-8 4v2h2v-2H7zm4 0v2h2v-2h-2zm4 0v4h2v-4h-2z"/></svg>
+        <span>Precios</span>
+      </button>
+      <button class="mobile-nav-btn" data-view="database" type="button">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 5h16v3H4V5zm0 5.5h16v3H4v-3zM4 16h16v3H4v-3z"/></svg>
+        <span>Reservas</span>
+      </button>
+      <button class="mobile-nav-btn" data-view="sync" type="button">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 4V1L8 5l4 4V6c3.31 0 6 2.69 6 6 0 1.01-.25 1.97-.7 2.8l1.46 1.46A7.93 7.93 0 0 0 20 12c0-4.42-3.58-8-8-8zm0 14c-3.31 0-6-2.69-6-6 0-1.01.25-1.97.7-2.8L5.24 7.74A7.93 7.93 0 0 0 4 12c0 4.42 3.58 8 8 8v3l4-4-4-4v3z"/></svg>
+        <span>Equipo</span>
+      </button>
+    </nav>
+  </div>
+
+  <!-- Modal Simple de Reserva (sin acompañantes, sin DNI, sin WhatsApp, sin estado) -->
+  <div id="booking-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="booking-modal-title">
+    <div class="modal-panel">
+      <div class="modal-header">
+        <h2 id="booking-modal-title">Nueva Reserva</h2>
+        <button id="btn-close-modal" class="btn btn-outline btn-close-x" type="button" aria-label="Cerrar">Cerrar ✕</button>
+      </div>
+      <form id="booking-form" class="modal-body" novalidate>
+        <input type="hidden" id="f-booking-id" />
+        <div id="f-error-box" class="alert alert-danger hidden"></div>
+
+        <!-- 1. Elegir casa -->
+        <div class="form-section">
+          <label class="field-label">1. Elegí la casa *</label>
+          <div id="f-house-selector" class="house-picker"></div>
+        </div>
+
+        <!-- 2. Nombre y Apellido juntos -->
+        <div class="form-group">
+          <label class="field-label" for="f-full-name">2. Nombre y Apellido *</label>
+          <input type="text" id="f-full-name" class="input" placeholder="Ej. Lucía Gómez" required />
+        </div>
+
+        <!-- 3. Cantidad de personas (máx 11) -->
+        <div class="form-group">
+          <label class="field-label" for="f-guests-count">3. Cantidad de personas (máximo 11) *</label>
+          <div class="stepper">
+            <button type="button" class="btn btn-outline stepper-btn" id="btn-guests-minus">−</button>
+            <input type="number" id="f-guests-count" class="input stepper-input" min="1" max="11" value="2" required />
+            <button type="button" class="btn btn-outline stepper-btn" id="btn-guests-plus">+</button>
+          </div>
+        </div>
+
+        <!-- 4. Desde qué noche y cantidad de noches -->
+        <div class="form-grid two-col">
+          <div class="form-group">
+            <label class="field-label" for="f-checkin">4. Primera noche (Ingreso) *</label>
+            <input type="date" id="f-checkin" class="input" required />
+          </div>
+          <div class="form-group">
+            <label class="field-label" for="f-nights">Cantidad de noches *</label>
+            <div class="stepper">
+              <button type="button" class="btn btn-outline stepper-btn" id="btn-nights-minus">−</button>
+              <input type="number" id="f-nights" class="input stepper-input" min="1" max="90" value="2" required />
+              <button type="button" class="btn btn-outline stepper-btn" id="btn-nights-plus">+</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="checkout-preview-bar">
+          <span>Sale el día: <strong id="f-checkout-label">—</strong></span>
+          <input type="date" id="f-checkout" class="input input-inline" aria-label="Fecha de salida" />
+        </div>
+
+        <!-- 5. Plata en Pesos Argentinos -->
+        <div class="pricing-box">
+          <div class="pricing-box-header">
+            <strong>5. Plata de la reserva ($ ARS)</strong>
+            <button type="button" id="btn-apply-calc" class="btn btn-olive">Calcular automático</button>
+          </div>
+          <div id="f-calc-breakdown" class="calc-mini-breakdown"></div>
+
+          <div class="form-grid two-col" style="margin-top: 10px;">
+            <div class="form-group">
+              <label class="field-label" for="f-total-ars">Total a cobrar ($)</label>
+              <input type="number" id="f-total-ars" class="input" min="0" step="500" required />
+            </div>
+            <div class="form-group">
+              <label class="field-label" for="f-deposit-ars">Seña / Reserva ($)</label>
+              <input type="number" id="f-deposit-ars" class="input" min="0" step="500" required />
+            </div>
+          </div>
+          <div class="balance-strip">
+            <span>Falta pagar al ingresar:</span>
+            <strong id="f-balance-ars">$ 0</strong>
+          </div>
+        </div>
+
+        <!-- 6. Notas -->
+        <div class="form-group">
+          <label class="field-label" for="f-notes">Notas (opcional)</label>
+          <input type="text" id="f-notes" class="input" placeholder="Ej. Llega a la tarde, cuna..." />
+        </div>
+
+        <div class="modal-footer">
+          <button type="button" id="btn-delete-booking" class="btn btn-danger hidden">Borrar reserva</button>
+          <div class="modal-footer-right">
+            <button type="button" id="btn-cancel-modal" class="btn btn-outline">Cancelar</button>
+            <button type="submit" class="btn btn-primary">Guardar Reserva</button>
+          </div>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- Notificaciones -->
+  <div id="toast-container" class="toast-container" aria-live="polite"></div>
+
+  <script type="module" src="./js/app.js"></script>
+</body>
+</html>
