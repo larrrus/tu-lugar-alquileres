@@ -1,31 +1,44 @@
-import { HOUSES, HOUSE_MAP, MAX_GUESTS_PER_HOUSE } from './constants.js';
+import {
+  HOUSES,
+  HOUSE_MAP,
+  MAX_GUESTS_PER_HOUSE,
+  CURRENCIES,
+  CURRENCY_MAP,
+  MIN_BOOKING_YEAR,
+  MIN_BOOKING_MONTH,
+  MIN_BOOKING_DATE
+} from './constants.js';
 import {
   todayISO,
   addDaysISO,
   diffNightsISO,
   formatShortDateAR,
+  formatFullDateAR,
   formatLongDateAR,
-  buildMonthGrid
+  buildMonthGrid,
+  clampDateToMin
 } from './dates.js';
 import {
   calculateStayPrice,
   createDefaultPricingConfig,
-  formatARS
+  formatARS,
+  formatMoney,
+  formatNumberWithDots,
+  parseMoneyInput
 } from './pricing.js';
 import {
   openDatabase,
   getAllBookings,
   getGuestFullName,
+  getBookingAmounts,
   saveBooking,
   deleteBooking,
+  ensureBookingCodePersisted,
   getPricingConfig,
   savePricingConfig,
   getOperatorName,
-  setOperatorName,
   getSyncConfig,
-  saveSyncConfig,
   exportBackupBundle,
-  importBackupBundle,
   syncWithCloud
 } from './db.js';
 
@@ -34,33 +47,51 @@ const MONTH_NAMES_ES = [
   'Julio', 'Agosto', 'Septiembre', 'Octubre', 'Noviembre', 'Diciembre'
 ];
 
+function getInitialCalendarPeriod() {
+  const now = new Date();
+  const y = now.getFullYear();
+  const m = now.getMonth();
+  if (y < MIN_BOOKING_YEAR || (y === MIN_BOOKING_YEAR && m < MIN_BOOKING_MONTH)) {
+    return { year: MIN_BOOKING_YEAR, month: MIN_BOOKING_MONTH, dayISO: MIN_BOOKING_DATE };
+  }
+  return { year: y, month: m, dayISO: todayISO() };
+}
+
+const initialCal = getInitialCalendarPeriod();
+
 const state = {
-  view: 'home', // 'home' | 'calendar' | 'calculator' | 'database' | 'sync'
+  view: 'home', // 'home' | 'calendar' | 'calculator' | 'database'
   bookings: [],
   pricingConfig: createDefaultPricingConfig(),
   operatorName: 'Equipo El Tranco',
   syncConfig: {},
-  // Calendario cuadrado (Lun-Dom)
+  // Calendario mensual
   calendarHouseFilter: 'all', // 'all' | houseId
-  calendarYear: new Date().getFullYear(),
-  calendarMonth: new Date().getMonth(),
-  selectedDayISO: todayISO(),
+  calendarYear: initialCal.year,
+  calendarMonth: initialCal.month,
+  selectedDayISO: initialCal.dayISO,
   // Calculadora
   calcInput: {
     houseId: HOUSES[0].id,
     nights: 3,
-    guests: 4
+    guests: 4,
+    withPet: false
   },
   // Reservas
   dbFilterHouse: 'all',
   dbSearch: '',
-  // Modal
-  modalPricingManualOverride: false
+  // Modal reserva
+  modalPricingManualOverride: false,
+  modalCurrency: 'ARS',
+  modalIsBooking: false,
+  // Modal éxito
+  lastSavedBooking: null
 };
 
 const mainEl = document.getElementById('main-content');
 const modalEl = document.getElementById('booking-modal');
 const formEl = document.getElementById('booking-form');
+const successModalEl = document.getElementById('success-modal');
 
 function esc(str) {
   return String(str ?? '')
@@ -71,6 +102,11 @@ function esc(str) {
     .replace(/'/g, '&#39;');
 }
 
+function formatGuestsLabel(count) {
+  const n = Number(count) || 1;
+  return `${n} persona${n === 1 ? '' : 's'}`;
+}
+
 function showToast(message, type = 'info') {
   const container = document.getElementById('toast-container');
   const el = document.createElement('div');
@@ -78,6 +114,10 @@ function showToast(message, type = 'info') {
   el.textContent = message;
   container.appendChild(el);
   setTimeout(() => el.remove(), 3800);
+}
+
+function isAtMinMonth(year, month) {
+  return year < MIN_BOOKING_YEAR || (year === MIN_BOOKING_YEAR && month <= MIN_BOOKING_MONTH);
 }
 
 async function refreshData() {
@@ -121,11 +161,188 @@ function render() {
   else if (state.view === 'calendar') renderCalendar();
   else if (state.view === 'calculator') renderCalculator();
   else if (state.view === 'database') renderDatabase();
-  else if (state.view === 'sync') renderSync();
 }
 
 // ============================================================================
-// 1. INICIO: SOLO LOGO + TEXTO + BOTÓN ANOTAR UNA NUEVA RESERVA
+// UTILIDADES DE COPIA AL PORTAPAPELES Y RESUMEN PARA HUÉSPED
+// ============================================================================
+function buildGuestSummaryText(booking) {
+  const h = HOUSE_MAP[booking.houseId];
+  const houseName = h ? h.name : booking.houseId;
+  const { currency, total, deposit, balance } = getBookingAmounts(booking);
+  const nightsLabel = `${booking.nights} noche${booking.nights === 1 ? '' : 's'}`;
+  const guestsLabel = formatGuestsLabel(booking.guestsCount);
+
+  const lines = [
+    '🏡 *Confirmación de Reserva — El Tranco*',
+    `🔖 *Reserva N°:* ${booking.bookingCode || '—'}`,
+    `🏠 *Alojamiento:* ${houseName}`,
+    `📅 *Ingreso:* ${formatFullDateAR(booking.checkIn)}`,
+    `📅 *Salida:* ${formatFullDateAR(booking.checkOut)} (${nightsLabel})`,
+    `👥 *Personas:* ${guestsLabel}`,
+    `🐾 *Mascota:* ${booking.withPet ? 'Sí' : 'No'}`,
+    `💰 *Total:* ${formatMoney(total, currency)}`,
+    `✅ *Seña / Pago realizado:* ${formatMoney(deposit, currency)}`,
+    `📌 *Resta pagar al ingresar:* ${formatMoney(balance, currency)}`,
+    '',
+    '¡Los esperamos!'
+  ];
+  return lines.join('\n');
+}
+
+async function copyTextToClipboard(text) {
+  if (navigator.clipboard && navigator.clipboard.writeText) {
+    try {
+      await navigator.clipboard.writeText(text);
+      return true;
+    } catch {
+      // Fallback
+    }
+  }
+  const ta = document.createElement('textarea');
+  ta.value = text;
+  ta.setAttribute('readonly', '');
+  ta.style.position = 'fixed';
+  ta.style.top = '-9999px';
+  document.body.appendChild(ta);
+  ta.select();
+  let ok = false;
+  try {
+    ok = document.execCommand('copy');
+  } catch {
+    ok = false;
+  }
+  document.body.removeChild(ta);
+  return ok;
+}
+
+async function copyBookingInfoForGuest(booking) {
+  let target = booking;
+  if (!target.bookingCode) {
+    target = await ensureBookingCodePersisted(target);
+    await refreshData();
+    tryAutoSync();
+  }
+  const summary = buildGuestSummaryText(target);
+  const copied = await copyTextToClipboard(summary);
+  if (copied) {
+    showToast(`Información copiada (${target.bookingCode}). ¡Lista para enviar!`, 'success');
+  } else {
+    showToast('No se pudo copiar automáticamente.', 'error');
+  }
+  return target;
+}
+
+// ============================================================================
+// CONFETI Y CARTEL DE RESERVA GUARDADA
+// ============================================================================
+let confettiAnimId = null;
+
+function launchConfetti() {
+  const canvas = document.getElementById('confetti-canvas');
+  if (!canvas) return;
+  if (confettiAnimId) cancelAnimationFrame(confettiAnimId);
+
+  canvas.classList.remove('hidden');
+  const dpr = window.devicePixelRatio || 1;
+  const width = window.innerWidth;
+  const height = window.innerHeight;
+  canvas.width = width * dpr;
+  canvas.height = height * dpr;
+  canvas.style.width = `${width}px`;
+  canvas.style.height = `${height}px`;
+
+  const ctx = canvas.getContext('2d');
+  ctx.scale(dpr, dpr);
+
+  const colors = ['#B75B36', '#4B5C3C', '#F4B942', '#E05A47', '#2563EB', '#22C55E', '#D97706', '#FFFFFF'];
+  const count = 130;
+  const particles = Array.from({ length: count }, () => ({
+    x: width * (0.2 + Math.random() * 0.6),
+    y: height * 0.35 + (Math.random() - 0.5) * 60,
+    vx: (Math.random() - 0.5) * 14,
+    vy: -6 - Math.random() * 11,
+    size: 7 + Math.random() * 7,
+    color: colors[Math.floor(Math.random() * colors.length)],
+    rotation: Math.random() * Math.PI * 2,
+    vRot: (Math.random() - 0.5) * 0.28,
+    shape: Math.random() > 0.35 ? 'rect' : 'circle',
+    opacity: 1
+  }));
+
+  const startTime = performance.now();
+  const duration = 2900;
+
+  function frame(now) {
+    const elapsed = now - startTime;
+    ctx.clearRect(0, 0, width, height);
+
+    let alive = false;
+    for (const p of particles) {
+      p.x += p.vx;
+      p.y += p.vy;
+      p.vy += 0.32; // gravedad
+      p.vx *= 0.99;
+      p.rotation += p.vRot;
+
+      if (elapsed > duration * 0.65) {
+        p.opacity = Math.max(0, 1 - (elapsed - duration * 0.65) / (duration * 0.35));
+      }
+
+      if (p.opacity > 0.02 && p.y < height + 40) {
+        alive = true;
+        ctx.save();
+        ctx.globalAlpha = p.opacity;
+        ctx.translate(p.x, p.y);
+        ctx.rotate(p.rotation);
+        ctx.fillStyle = p.color;
+        if (p.shape === 'rect') {
+          ctx.fillRect(-p.size / 2, -p.size / 3, p.size, p.size * 0.6);
+        } else {
+          ctx.beginPath();
+          ctx.arc(0, 0, p.size * 0.38, 0, Math.PI * 2);
+          ctx.fill();
+        }
+        ctx.restore();
+      }
+    }
+
+    if (alive && elapsed < duration) {
+      confettiAnimId = requestAnimationFrame(frame);
+    } else {
+      ctx.clearRect(0, 0, width, height);
+      canvas.classList.add('hidden');
+      confettiAnimId = null;
+    }
+  }
+
+  confettiAnimId = requestAnimationFrame(frame);
+}
+
+function openSuccessModal(booking) {
+  state.lastSavedBooking = booking;
+  const h = HOUSE_MAP[booking.houseId];
+  const { currency, total } = getBookingAmounts(booking);
+  document.getElementById('success-booking-code').textContent = `Reserva N° ${booking.bookingCode}`;
+  document.getElementById('success-summary-line').innerHTML = `
+    <strong>${esc(h?.name || '')}</strong><br>
+    Del ${formatFullDateAR(booking.checkIn)} al ${formatFullDateAR(booking.checkOut)}
+    (${booking.nights} noche${booking.nights === 1 ? '' : 's'})<br>
+    Total: <strong>${formatMoney(total, currency)}</strong>
+  `;
+  const copyBtn = document.getElementById('btn-success-copy');
+  copyBtn.textContent = 'Copiar información de reserva';
+  successModalEl.classList.remove('hidden');
+  launchConfetti();
+}
+
+function closeSuccessModal() {
+  successModalEl.classList.add('hidden');
+  state.lastSavedBooking = null;
+}
+
+// ============================================================================
+// 1. INICIO
 // ============================================================================
 function renderHome() {
   mainEl.innerHTML = `
@@ -143,46 +360,105 @@ function renderHome() {
 }
 
 // ============================================================================
-// 2. CALENDARIO CUADRADO (LUNES A DOMINGO) CON DESPLEGABLES DE MES/AÑO Y FLECHAS
+// 2. CALENDARIO MENSUAL CON BARRAS CONTINUAS (CHECK-IN / CHECK-OUT MEDIO DÍA)
 // ============================================================================
+function buildWeekBarLanes(weekCells, visibleBookings) {
+  const wStart = weekCells[0].iso;
+  const wEnd = weekCells[6].iso;
+  const houseOrder = Object.fromEntries(HOUSES.map((h, i) => [h.id, i]));
+
+  const segments = [];
+  for (const b of visibleBookings) {
+    const checkOut = b.checkOut || addDaysISO(b.checkIn, b.nights);
+    if (b.checkIn > wEnd || checkOut < wStart) continue;
+
+    const startsBefore = b.checkIn < wStart;
+    const endsAfter = checkOut > wEnd;
+
+    const startHalf = startsBefore ? 0 : diffNightsISO(wStart, b.checkIn) * 2 + 1;
+    const endHalf = endsAfter ? 14 : diffNightsISO(wStart, checkOut) * 2 + 1;
+
+    if (endHalf <= startHalf) continue;
+
+    segments.push({
+      booking: b,
+      houseIdx: houseOrder[b.houseId] ?? 99,
+      startHalf,
+      endHalf,
+      startsBefore,
+      endsAfter
+    });
+  }
+
+  segments.sort((a, b) => {
+    if (a.houseIdx !== b.houseIdx) return a.houseIdx - b.houseIdx;
+    if (a.startHalf !== b.startHalf) return a.startHalf - b.startHalf;
+    return b.endHalf - a.endHalf;
+  });
+
+  const lanes = [];
+  for (const seg of segments) {
+    let placed = false;
+    for (const lane of lanes) {
+      const overlaps = lane.some(other => other.startHalf < seg.endHalf && seg.startHalf < other.endHalf);
+      if (!overlaps) {
+        lane.push(seg);
+        placed = true;
+        break;
+      }
+    }
+    if (!placed) {
+      lanes.push([seg]);
+    }
+  }
+
+  return lanes;
+}
+
 function renderCalendar() {
+  // Asegurar nunca estar antes de Diciembre 2026
+  if (isAtMinMonth(state.calendarYear, state.calendarMonth)) {
+    state.calendarYear = MIN_BOOKING_YEAR;
+    state.calendarMonth = MIN_BOOKING_MONTH;
+  }
+
   const year = state.calendarYear;
   const month = state.calendarMonth;
   const today = todayISO();
   const cells = buildMonthGrid(year, month);
   const weekdays = ['Lun', 'Mar', 'Mié', 'Jue', 'Vie', 'Sáb', 'Dom'];
-
-  const currentYear = new Date().getFullYear();
-  const yearOptions = [];
-  for (let y = currentYear - 2; y <= currentYear + 5; y++) {
-    yearOptions.push(y);
-  }
-  if (!yearOptions.includes(year)) yearOptions.push(year);
-  yearOptions.sort((a, b) => a - b);
+  const prevDisabled = isAtMinMonth(year, month);
 
   const visibleBookings = state.bookings.filter(b => {
     if (state.calendarHouseFilter !== 'all' && b.houseId !== state.calendarHouseFilter) return false;
     return true;
   });
 
-  const firstVisible = cells[0].iso;
-  const lastVisible = addDaysISO(cells[cells.length - 1].iso, 1);
-  const bookingsInRange = visibleBookings.filter(b => b.checkIn < lastVisible && b.checkOut > firstVisible);
-
-  // Asegurar que el día seleccionado pertenezca al mes visible o usar hoy/día 1
+  // Asegurar día seleccionado dentro del mes visible y >= MIN_BOOKING_DATE
   const selectedInGrid = cells.some(c => c.iso === state.selectedDayISO);
-  if (!selectedInGrid) {
-    state.selectedDayISO = today.startsWith(`${year}-${String(month + 1).padStart(2, '0')}`)
+  if (!selectedInGrid || state.selectedDayISO < MIN_BOOKING_DATE) {
+    const monthPrefix = `${year}-${String(month + 1).padStart(2, '0')}`;
+    state.selectedDayISO = today.startsWith(monthPrefix) && today >= MIN_BOOKING_DATE
       ? today
-      : `${year}-${String(month + 1).padStart(2, '0')}-01`;
+      : clampDateToMin(`${monthPrefix}-01`, MIN_BOOKING_DATE);
   }
-  const selectedDayBookings = visibleBookings.filter(
+
+  const selectedDayStaying = visibleBookings.filter(
     b => b.checkIn <= state.selectedDayISO && b.checkOut > state.selectedDayISO
   );
+  const selectedDayLeaving = visibleBookings.filter(
+    b => b.checkOut === state.selectedDayISO
+  );
+
+  // Dividir celdas en filas de semanas (7 días cada una)
+  const weeks = [];
+  for (let i = 0; i < cells.length; i += 7) {
+    weeks.push(cells.slice(i, i + 7));
+  }
+
+  const monthTitle = `${MONTH_NAMES_ES[month]} ${year}`;
 
   mainEl.innerHTML = `
-    <h2 class="section-title">Calendario</h2>
-
     <div class="filter-bar" role="group" aria-label="Elegir casa">
       <button class="filter-chip ${state.calendarHouseFilter === 'all' ? 'active' : ''}"
         style="${state.calendarHouseFilter === 'all' ? 'background:var(--terracota);color:#fff;border-color:var(--terracota);' : ''}"
@@ -202,60 +478,79 @@ function renderCalendar() {
       }).join('')}
     </div>
 
-    <div class="calendar-nav-card">
-      <div class="cal-top-controls">
-        <button class="btn btn-outline cal-arrow-btn" id="cal-prev" aria-label="Mes anterior">◀</button>
-        <select id="cal-month-select" class="cal-select" aria-label="Elegir mes">
-          ${MONTH_NAMES_ES.map((mName, idx) => `<option value="${idx}" ${idx === month ? 'selected' : ''}>${mName}</option>`).join('')}
-        </select>
-        <select id="cal-year-select" class="cal-select cal-select-year" aria-label="Elegir año">
-          ${yearOptions.map(y => `<option value="${y}" ${y === year ? 'selected' : ''}>${y}</option>`).join('')}
-        </select>
-        <button class="btn btn-outline cal-arrow-btn" id="cal-next" aria-label="Mes siguiente">▶</button>
-      </div>
-      <div class="calendar-sub-actions">
-        <button class="btn btn-dark" id="cal-today">Hoy</button>
-        <button class="btn btn-primary" id="cal-btn-new">+ Anotar reserva</button>
-      </div>
+    <div class="calendar-month-header">
+      <button class="btn btn-outline cal-nav-arrow" id="cal-prev" aria-label="Mes anterior" ${prevDisabled ? 'disabled' : ''}>◀</button>
+      <h2 class="cal-month-title">${esc(monthTitle)}</h2>
+      <button class="btn btn-outline cal-nav-arrow" id="cal-next" aria-label="Mes siguiente">▶</button>
     </div>
 
-    <!-- Leyenda de alto contraste -->
-    <div class="legend-strip">
-      ${HOUSES.map(h => `
-        <span class="legend-item" style="background:${h.pillBg};color:${h.pillText};border:2px solid ${h.pillBorder};">
-          ${esc(h.code)} = ${esc(h.name)}
-        </span>
-      `).join('')}
+    <div class="calendar-top-actions">
+      <button class="btn btn-dark" id="cal-today">Hoy</button>
+      <button class="btn btn-primary" id="cal-btn-new">+ Anotar reserva</button>
     </div>
 
-    <!-- Calendario cuadrado Lunes a Domingo -->
-    <div class="square-calendar">
-      ${weekdays.map(w => `<div class="cal-weekday">${w}</div>`).join('')}
-      ${cells.map(cell => {
-        const dayBookings = bookingsInRange.filter(b => b.checkIn <= cell.iso && b.checkOut > cell.iso);
-        const isToday = cell.iso === today;
-        const isSelected = cell.iso === state.selectedDayISO;
-        return `
-          <div class="cal-cell ${cell.inMonth ? '' : 'out-month'} ${isToday ? 'is-today' : ''} ${isSelected ? 'is-selected' : ''}" data-day-iso="${cell.iso}">
-            <div class="cal-day-num">${cell.day}</div>
-            <div class="cal-events">
-              ${dayBookings.map(b => {
-                const h = HOUSE_MAP[b.houseId];
-                const name = getGuestFullName(b);
-                const shortLabel = state.calendarHouseFilter === 'all' ? `${h.code}·${name}` : name;
-                return `
-                  <div class="cal-pill"
-                    style="background:${h.pillBg};color:${h.pillText};border-color:${h.pillBorder};"
-                    data-cal-edit="${b.id}"
-                    title="${esc(h.name)} - ${esc(name)} (${b.guestsCount}/11 pers.)">
-                    <span class="cal-pill-text">${esc(shortLabel)}</span>
-                  </div>
-                `;
-              }).join('')}
+    <!-- Calendario mensual por semanas con barras continuas -->
+    <div class="month-calendar" role="grid" aria-label="${esc(monthTitle)}">
+      <div class="month-weekdays">
+        ${weekdays.map(w => `<div class="cal-weekday">${w}</div>`).join('')}
+      </div>
+      <div class="month-weeks">
+        ${weeks.map(weekCells => {
+          const lanes = buildWeekBarLanes(weekCells, visibleBookings);
+          const laneCount = Math.max(1, lanes.length);
+          const minWeekHeight = Math.max(82, 34 + laneCount * 28);
+
+          return `
+            <div class="cal-week-row" style="min-height:${minWeekHeight}px;">
+              <div class="cal-week-bg">
+                ${weekCells.map(cell => {
+                  const isToday = cell.iso === today;
+                  const isSelected = cell.iso === state.selectedDayISO;
+                  const isBeforeMin = cell.iso < MIN_BOOKING_DATE;
+                  return `
+                    <div class="cal-day-cell ${cell.inMonth ? '' : 'out-month'} ${isToday ? 'is-today' : ''} ${isSelected ? 'is-selected' : ''} ${isBeforeMin ? 'is-disabled-day' : ''}"
+                      ${isBeforeMin ? '' : `data-day-iso="${cell.iso}"`}>
+                      <span class="cal-day-num">${cell.day}</span>
+                    </div>
+                  `;
+                }).join('')}
+              </div>
+              <div class="cal-week-bars">
+                ${lanes.map((lane, laneIdx) => lane.map(seg => {
+                  const b = seg.booking;
+                  const h = HOUSE_MAP[b.houseId];
+                  const name = getGuestFullName(b);
+                  const spanCols = seg.endHalf - seg.startHalf;
+                  const isCheckoutStub = seg.startsBefore && spanCols === 1;
+                  const labelText = isCheckoutStub
+                    ? ''
+                    : (state.calendarHouseFilter === 'all' ? `${h.code} · ${name}` : name);
+
+                  const classes = [
+                    'cal-span-bar',
+                    seg.startsBefore ? 'cont-left' : 'cap-left',
+                    seg.endsAfter ? 'cont-right' : 'cap-right',
+                    isCheckoutStub ? 'is-stub' : ''
+                  ].filter(Boolean).join(' ');
+
+                  const titleText = `${h.name} — ${name} (${formatGuestsLabel(b.guestsCount)})${b.isBooking ? ' · Booking' : ''} · ${formatShortDateAR(b.checkIn)} al ${formatShortDateAR(b.checkOut)}`;
+
+                  return `
+                    <button type="button"
+                      class="${classes}"
+                      data-cal-edit="${b.id}"
+                      title="${esc(titleText)}"
+                      style="grid-column:${seg.startHalf + 1} / ${seg.endHalf + 1}; grid-row:${laneIdx + 1}; background:${h.pillBg}; color:${h.pillText}; border-color:${h.pillBorder};">
+                      ${b.isBooking && !isCheckoutStub ? '<span class="cal-booking-mini" title="Booking">B</span>' : ''}
+                      <span class="cal-span-text">${esc(labelText)}</span>
+                    </button>
+                  `;
+                }).join('')).join('')}
+              </div>
             </div>
-          </div>
-        `;
-      }).join('')}
+          `;
+        }).join('')}
+      </div>
     </div>
 
     <!-- Detalle grande del día seleccionado -->
@@ -267,20 +562,37 @@ function renderCalendar() {
         <button class="btn btn-primary" id="cal-add-selected-day">+ Reservar este día</button>
       </div>
       <div class="day-detail-list">
-        ${selectedDayBookings.length === 0
-          ? `<p class="muted" style="margin:0;">Todas las casas filtradas están libres este día.</p>`
-          : selectedDayBookings.map(b => {
+        ${selectedDayLeaving.length > 0 ? selectedDayLeaving.map(b => {
+          const h = HOUSE_MAP[b.houseId];
+          const name = getGuestFullName(b);
+          return `
+            <button type="button" class="vday-checkout-note" data-cal-edit="${b.id}">
+              <span>↪ Sale esta mañana: <strong>${esc(name)}</strong> (${esc(h.name)})</span>
+              ${b.isBooking ? '<span class="booking-badge-sm">Booking</span>' : ''}
+            </button>
+          `;
+        }).join('') : ''}
+
+        ${selectedDayStaying.length === 0
+          ? `<p class="muted" style="margin:0;">Todas las casas filtradas están libres esta noche.</p>`
+          : selectedDayStaying.map(b => {
               const h = HOUSE_MAP[b.houseId];
               const name = getGuestFullName(b);
+              const { currency, total, deposit } = getBookingAmounts(b);
               return `
                 <button type="button" class="vday-booking-btn" style="border-left-color:${h.color};" data-cal-edit="${b.id}">
                   <div class="vday-booking-top">
-                    <span class="vday-house-tag" style="background:${h.pillBg};color:${h.pillText};border-color:${h.pillBorder};">${esc(h.name)}</span>
-                    <strong>${b.guestsCount}/11 personas</strong>
+                    <div class="vday-tags-group">
+                      <span class="vday-house-tag" style="background:${h.pillBg};color:${h.pillText};border-color:${h.pillBorder};">${esc(h.name)}</span>
+                      ${b.bookingCode ? `<span class="code-pill">${esc(b.bookingCode)}</span>` : ''}
+                      ${b.isBooking ? `<span class="booking-badge">Booking</span>` : ''}
+                      ${b.withPet ? `<span class="pet-badge">🐾 Mascota</span>` : ''}
+                    </div>
+                    <strong>${formatGuestsLabel(b.guestsCount)}</strong>
                   </div>
                   <div class="vday-guest-name">${esc(name)}</div>
-                  <div class="muted">Del ${formatShortDateAR(b.checkIn)} al ${formatShortDateAR(b.checkOut)} (${b.nights} noche${b.nights > 1 ? 's' : ''})</div>
-                  <div><strong>Total: ${formatARS(b.pricing?.totalARS)}</strong> · Seña: ${formatARS(b.pricing?.depositARS)}</div>
+                  <div class="muted">Del ${formatShortDateAR(b.checkIn)} al ${formatShortDateAR(b.checkOut)} (${b.nights} noche${b.nights === 1 ? '' : 's'})</div>
+                  <div><strong>Total: ${formatMoney(total, currency)}</strong> · Seña / Pago realizado: ${formatMoney(deposit, currency)}</div>
                 </button>
               `;
             }).join('')
@@ -290,28 +602,31 @@ function renderCalendar() {
   `;
 
   document.getElementById('cal-prev').onclick = () => {
+    if (isAtMinMonth(state.calendarYear, state.calendarMonth)) return;
     state.calendarMonth--;
-    if (state.calendarMonth < 0) { state.calendarMonth = 11; state.calendarYear--; }
+    if (state.calendarMonth < 0) {
+      state.calendarMonth = 11;
+      state.calendarYear--;
+    }
+    if (isAtMinMonth(state.calendarYear, state.calendarMonth)) {
+      state.calendarYear = MIN_BOOKING_YEAR;
+      state.calendarMonth = MIN_BOOKING_MONTH;
+    }
     renderCalendar();
   };
   document.getElementById('cal-next').onclick = () => {
     state.calendarMonth++;
-    if (state.calendarMonth > 11) { state.calendarMonth = 0; state.calendarYear++; }
-    renderCalendar();
-  };
-  document.getElementById('cal-month-select').onchange = (e) => {
-    state.calendarMonth = Number(e.target.value);
-    renderCalendar();
-  };
-  document.getElementById('cal-year-select').onchange = (e) => {
-    state.calendarYear = Number(e.target.value);
+    if (state.calendarMonth > 11) {
+      state.calendarMonth = 0;
+      state.calendarYear++;
+    }
     renderCalendar();
   };
   document.getElementById('cal-today').onclick = () => {
-    const now = new Date();
-    state.calendarYear = now.getFullYear();
-    state.calendarMonth = now.getMonth();
-    state.selectedDayISO = todayISO();
+    const p = getInitialCalendarPeriod();
+    state.calendarYear = p.year;
+    state.calendarMonth = p.month;
+    state.selectedDayISO = p.dayISO;
     renderCalendar();
   };
   document.getElementById('cal-btn-new').onclick = () => {
@@ -321,7 +636,7 @@ function renderCalendar() {
   };
   document.getElementById('cal-add-selected-day').onclick = () => {
     openBookingModal({
-      checkIn: state.selectedDayISO,
+      checkIn: clampDateToMin(state.selectedDayISO, MIN_BOOKING_DATE),
       houseId: state.calendarHouseFilter !== 'all' ? state.calendarHouseFilter : HOUSES[0].id
     });
   };
@@ -333,8 +648,7 @@ function renderCalendar() {
     };
   });
   mainEl.querySelectorAll('[data-day-iso]').forEach(cell => {
-    cell.onclick = (e) => {
-      if (e.target.closest('[data-cal-edit]')) return;
+    cell.onclick = () => {
       state.selectedDayISO = cell.dataset.dayIso;
       renderCalendar();
     };
@@ -348,22 +662,59 @@ function renderCalendar() {
 }
 
 // ============================================================================
-// 3. CALCULADORA DE PRECIOS Y DESCUENTOS EDITABLES ($ ARS)
+// 3. CALCULADORA DE PRECIOS, EXTRA MASCOTA Y DESCUENTOS CLAROS ($ ARS)
 // ============================================================================
+function describeDayRule(r) {
+  const n = Math.max(1, Number(r.minNights) || 1);
+  const pct = Math.max(0, Number(r.percent) || 0);
+  return `Si se queda ${n} o más noches → ${pct}% de descuento`;
+}
+
+function describeGuestRule(r) {
+  const g = Math.max(1, Number(r.guests) || 1);
+  const pct = Math.max(0, Number(r.percent) || 0);
+  const personaTxt = g === 1 ? '1 persona' : `${g} personas`;
+  if (r.operator === 'lte') return `Si vienen hasta ${personaTxt} → ${pct}% de descuento`;
+  if (r.operator === 'gte') return `Si vienen ${personaTxt} o más → ${pct}% de descuento`;
+  return `Si vienen exactamente ${personaTxt} → ${pct}% de descuento`;
+}
+
+function bindMoneyInputFormatting(inputEl, onNumericChange) {
+  inputEl.onfocus = () => {
+    if (parseMoneyInput(inputEl.value) === 0) {
+      inputEl.select();
+    }
+  };
+  inputEl.oninput = () => {
+    const rawDigits = inputEl.value.replace(/[^\d]/g, '');
+    if (!rawDigits) {
+      inputEl.value = '';
+      if (onNumericChange) onNumericChange(0);
+      return;
+    }
+    const num = parseInt(rawDigits, 10) || 0;
+    inputEl.value = formatNumberWithDots(num);
+    if (onNumericChange) onNumericChange(num);
+  };
+}
+
 function renderCalculator() {
   const cfg = state.pricingConfig;
   const quote = calculateStayPrice({
     houseId: state.calcInput.houseId,
     nights: state.calcInput.nights,
     guests: state.calcInput.guests,
+    withPet: state.calcInput.withPet,
     pricingConfig: cfg
   });
   const house = HOUSE_MAP[state.calcInput.houseId];
+  const petExtraVal = Math.max(0, Math.round(Number(cfg.petExtraARS ?? 10000) || 0));
 
   mainEl.innerHTML = `
-    <h2 class="section-title">Calculadora de Precios ($ ARS)</h2>
+    <h2 class="section-title">Precios y Descuentos ($ ARS)</h2>
 
     <div class="card">
+      <h3 class="module-card-title" style="margin-bottom:10px;">Calcular presupuesto</h3>
       <div class="form-group">
         <label class="field-label" for="calc-house">Elegí la casa</label>
         <select id="calc-house" class="input">
@@ -381,7 +732,7 @@ function renderCalculator() {
           </div>
         </div>
         <div class="form-group">
-          <label class="field-label" for="calc-guests">Personas (máx. 11)</label>
+          <label class="field-label" for="calc-guests">Cantidad de personas</label>
           <div class="stepper">
             <button type="button" class="btn btn-outline stepper-btn" id="calc-guests-minus">−</button>
             <input type="number" id="calc-guests" class="input stepper-input" min="1" max="11" value="${state.calcInput.guests}" />
@@ -390,33 +741,50 @@ function renderCalculator() {
         </div>
       </div>
 
+      <label class="check-card ${state.calcInput.withPet ? 'is-checked' : ''}" for="calc-with-pet" style="margin-bottom:12px;">
+        <input type="checkbox" id="calc-with-pet" class="check-card-input" ${state.calcInput.withPet ? 'checked' : ''} />
+        <span class="check-card-box" aria-hidden="true">✓</span>
+        <span class="check-card-text">
+          <strong>Viene con mascota</strong>
+          <small>+ ${formatARS(petExtraVal)} por toda la estadía</small>
+        </span>
+      </label>
+
       <div class="quote-box">
         <div style="font-weight:700;font-size:1.15rem;margin-bottom:6px;">
-          ${esc(house.name)} · ${quote.nights} noche(s) · ${quote.guests} persona(s)
+          ${esc(house.name)} · ${quote.nights} noche${quote.nights === 1 ? '' : 's'} · ${formatGuestsLabel(quote.guests)}
         </div>
         <div class="quote-row">
-          <span>Precio base (${quote.nights} noches)</span>
+          <span>Precio base (${quote.nights} noche${quote.nights === 1 ? '' : 's'})</span>
           <strong>${formatARS(quote.nightlyBaseTotal)}</strong>
         </div>
-        <div class="quote-row">
-          <span>Adicional personas (${quote.extraGuests} extra)</span>
-          <strong>${formatARS(quote.nightlyExtraTotal)}</strong>
-        </div>
-        <div class="quote-row" style="color:#A6E38E;">
-          <span>Descuento por días (${quote.dayDiscountPercent}%)</span>
-          <strong>− ${formatARS(quote.dayDiscountARS)}</strong>
-        </div>
-        <div class="quote-row" style="color:#A6E38E;">
-          <span>Descuento por personas (${quote.guestDiscountPercent}%)</span>
-          <strong>− ${formatARS(quote.guestDiscountARS)}</strong>
-        </div>
+        ${quote.extraGuests > 0 ? `
+          <div class="quote-row">
+            <span>Adicional personas (${quote.extraGuests} extra)</span>
+            <strong>${formatARS(quote.nightlyExtraTotal)}</strong>
+          </div>
+        ` : ''}
+        ${quote.dayDiscountARS > 0 ? `
+          <div class="quote-row" style="color:#A6E38E;">
+            <span>Descuento por días (${quote.dayDiscountPercent}%)</span>
+            <strong>− ${formatARS(quote.dayDiscountARS)}</strong>
+          </div>
+        ` : ''}
+        ${quote.guestDiscountARS > 0 ? `
+          <div class="quote-row" style="color:#A6E38E;">
+            <span>Descuento por personas (${quote.guestDiscountPercent}%)</span>
+            <strong>− ${formatARS(quote.guestDiscountARS)}</strong>
+          </div>
+        ` : ''}
+        ${quote.petExtraARS > 0 ? `
+          <div class="quote-row">
+            <span>Extra por mascota (único pago)</span>
+            <strong>+ ${formatARS(quote.petExtraARS)}</strong>
+          </div>
+        ` : ''}
         <div class="quote-total">
           <span>TOTAL A COBRAR</span>
           <span>${formatARS(quote.totalARS)}</span>
-        </div>
-        <div style="margin-top:10px;font-size:1rem;">
-          Seña sugerida (${cfg.suggestedDepositPercent}%): <strong>${formatARS(quote.suggestedDepositARS)}</strong><br>
-          Resta pagar al llegar: <strong>${formatARS(quote.balanceARS)}</strong>
         </div>
       </div>
 
@@ -425,8 +793,9 @@ function renderCalculator() {
       </button>
     </div>
 
+    <!-- Precios por noche y Extra por mascota -->
     <div class="card">
-      <h3 class="module-card-title" style="margin-bottom:10px;">Editar precios por noche ($ ARS)</h3>
+      <h3 class="module-card-title" style="margin-bottom:10px;">Precios por noche ($ ARS)</h3>
       ${HOUSES.map(h => {
         const r = cfg.houses[h.id];
         return `
@@ -434,89 +803,107 @@ function renderCalculator() {
             <strong style="color:${h.color};display:block;margin-bottom:8px;font-size:1.1rem;">${esc(h.name)}</strong>
             <div class="form-group">
               <label class="field-label">Precio base por noche ($)</label>
-              <input type="number" class="input" data-rate-house="${h.id}" data-rate-field="baseNightlyRate" min="0" step="1000" value="${r.baseNightlyRate}" />
+              <input type="text" inputmode="numeric" class="input money-input" data-rate-house="${h.id}" data-rate-field="baseNightlyRate" value="${formatNumberWithDots(r.baseNightlyRate)}" />
             </div>
             <div class="form-grid two-col">
               <div class="form-group" style="margin:0;">
                 <label class="field-label">Personas incluidas</label>
-                <input type="number" class="input" data-rate-house="${h.id}" data-rate-field="includedGuests" min="0" max="11" value="${r.includedGuests}" />
+                <input type="number" class="input" data-rate-house-num="${h.id}" data-rate-field="includedGuests" min="0" max="11" value="${r.includedGuests}" />
               </div>
               <div class="form-group" style="margin:0;">
                 <label class="field-label">Extra por persona ($)</label>
-                <input type="number" class="input" data-rate-house="${h.id}" data-rate-field="extraGuestRate" min="0" step="500" value="${r.extraGuestRate}" />
+                <input type="text" inputmode="numeric" class="input money-input" data-rate-house="${h.id}" data-rate-field="extraGuestRate" value="${formatNumberWithDots(r.extraGuestRate)}" />
               </div>
             </div>
           </div>
         `;
       }).join('')}
 
-      <div class="form-grid two-col">
-        <div class="form-group">
-          <label class="field-label" for="cfg-deposit-pct">Seña sugerida (%)</label>
-          <input type="number" id="cfg-deposit-pct" class="input" min="0" max="100" value="${cfg.suggestedDepositPercent}" />
-        </div>
-        <div class="form-group">
-          <label class="field-label" for="cfg-combine-mode">Cómo sumar descuentos</label>
-          <select id="cfg-combine-mode" class="input">
-            <option value="sum" ${cfg.combineMode === 'sum' ? 'selected' : ''}>Sumar días + personas</option>
-            <option value="max" ${cfg.combineMode === 'max' ? 'selected' : ''}>Aplicar el descuento mayor</option>
-          </select>
-        </div>
+      <div class="pet-config-box">
+        <label class="field-label" for="cfg-pet-extra">🐾 Extra por mascota ($ ARS — pago único por estadía)</label>
+        <p class="small muted" style="margin:2px 0 8px;">Se suma una sola vez al total cuando la reserva incluye mascota (sin descuento).</p>
+        <input type="text" inputmode="numeric" id="cfg-pet-extra" class="input money-input" value="${formatNumberWithDots(petExtraVal)}" />
       </div>
     </div>
 
+    <!-- Descuentos por noches -->
     <div class="card">
-      <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:10px;flex-wrap:wrap;">
-        <h3 class="module-card-title" style="margin:0;">Descuentos por cantidad de Días</h3>
+      <div class="discount-section-head">
+        <div>
+          <h3 class="module-card-title" style="margin:0;">Descuentos por cantidad de noches</h3>
+          <p class="small muted" style="margin:2px 0 0;">Tocá el botón verde o gris para activar o apagar cada descuento.</p>
+        </div>
         <button class="btn btn-outline" id="btn-add-day-rule">+ Agregar</button>
       </div>
-      ${cfg.dayDiscounts.map((r, idx) => `
-        <div class="rule-row">
-          <input type="text" class="input" data-day-idx="${idx}" data-day-field="label" value="${esc(r.label)}" placeholder="Nombre del descuento" />
-          <div class="rule-row-inline">
-            <span>Desde</span>
-            <input type="number" class="input" style="width:90px;" data-day-idx="${idx}" data-day-field="minNights" min="1" value="${r.minNights}" />
-            <span>noches →</span>
-            <input type="number" class="input" style="width:90px;" data-day-idx="${idx}" data-day-field="percent" min="0" max="100" value="${r.percent}" />
-            <span>%</span>
+
+      ${cfg.dayDiscounts.length === 0
+        ? `<p class="muted">No hay descuentos por noches cargados.</p>`
+        : cfg.dayDiscounts.map((r, idx) => `
+          <div class="discount-card ${r.active ? 'is-active' : 'is-inactive'}">
+            <div class="discount-card-top">
+              <div class="discount-summary">${esc(describeDayRule(r))}</div>
+              <button type="button" class="discount-toggle-pill ${r.active ? 'on' : 'off'}" data-toggle-day="${idx}">
+                ${r.active ? 'Activado ✓' : 'Desactivado'}
+              </button>
+            </div>
+            <div class="discount-controls">
+              <label class="discount-field">
+                <span>Desde</span>
+                <input type="number" class="input discount-num-input" data-day-idx="${idx}" data-day-field="minNights" min="1" value="${r.minNights}" />
+                <span>noches</span>
+              </label>
+              <label class="discount-field">
+                <span>Descuento</span>
+                <input type="number" class="input discount-num-input" data-day-idx="${idx}" data-day-field="percent" min="0" max="100" value="${r.percent}" />
+                <span>%</span>
+              </label>
+              <button type="button" class="btn btn-danger discount-del-btn" data-del-day="${idx}">Quitar</button>
+            </div>
           </div>
-          <div class="rule-row-inline" style="justify-content:space-between;">
-            <label style="display:flex;align-items:center;gap:8px;cursor:pointer;font-weight:700;">
-              <input type="checkbox" style="width:22px;height:22px;" data-day-idx="${idx}" data-day-field="active" ${r.active ? 'checked' : ''} /> Activo
-            </label>
-            <button type="button" class="btn btn-danger" data-del-day="${idx}">Quitar</button>
-          </div>
-        </div>
-      `).join('')}
+        `).join('')
+      }
     </div>
 
+    <!-- Descuentos por personas -->
     <div class="card">
-      <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:10px;flex-wrap:wrap;">
-        <h3 class="module-card-title" style="margin:0;">Descuentos por cantidad de Personas</h3>
+      <div class="discount-section-head">
+        <div>
+          <h3 class="module-card-title" style="margin:0;">Descuentos por cantidad de personas</h3>
+          <p class="small muted" style="margin:2px 0 0;">Por ejemplo, para parejas o grupos grandes.</p>
+        </div>
         <button class="btn btn-outline" id="btn-add-guest-rule">+ Agregar</button>
       </div>
-      ${cfg.guestDiscounts.map((r, idx) => `
-        <div class="rule-row">
-          <input type="text" class="input" data-guest-idx="${idx}" data-guest-field="label" value="${esc(r.label)}" placeholder="Nombre del descuento" />
-          <div class="rule-row-inline">
-            <select class="input" style="width:auto;" data-guest-idx="${idx}" data-guest-field="operator">
-              <option value="lte" ${r.operator === 'lte' ? 'selected' : ''}>Hasta</option>
-              <option value="gte" ${r.operator === 'gte' ? 'selected' : ''}>Desde</option>
-              <option value="eq" ${r.operator === 'eq' ? 'selected' : ''}>Exacto</option>
-            </select>
-            <input type="number" class="input" style="width:85px;" data-guest-idx="${idx}" data-guest-field="guests" min="1" max="11" value="${r.guests}" />
-            <span>pers. →</span>
-            <input type="number" class="input" style="width:85px;" data-guest-idx="${idx}" data-guest-field="percent" min="0" max="100" value="${r.percent}" />
-            <span>%</span>
+
+      ${cfg.guestDiscounts.length === 0
+        ? `<p class="muted">No hay descuentos por personas cargados.</p>`
+        : cfg.guestDiscounts.map((r, idx) => `
+          <div class="discount-card ${r.active ? 'is-active' : 'is-inactive'}">
+            <div class="discount-card-top">
+              <div class="discount-summary">${esc(describeGuestRule(r))}</div>
+              <button type="button" class="discount-toggle-pill ${r.active ? 'on' : 'off'}" data-toggle-guest="${idx}">
+                ${r.active ? 'Activado ✓' : 'Desactivado'}
+              </button>
+            </div>
+            <div class="discount-controls">
+              <select class="input discount-op-select" data-guest-idx="${idx}" data-guest-field="operator">
+                <option value="lte" ${r.operator === 'lte' ? 'selected' : ''}>Hasta</option>
+                <option value="gte" ${r.operator === 'gte' ? 'selected' : ''}>Desde</option>
+                <option value="eq" ${r.operator === 'eq' ? 'selected' : ''}>Exacto</option>
+              </select>
+              <label class="discount-field">
+                <input type="number" class="input discount-num-input" data-guest-idx="${idx}" data-guest-field="guests" min="1" max="11" value="${r.guests}" />
+                <span>pers.</span>
+              </label>
+              <label class="discount-field">
+                <span>Desc.</span>
+                <input type="number" class="input discount-num-input" data-guest-idx="${idx}" data-guest-field="percent" min="0" max="100" value="${r.percent}" />
+                <span>%</span>
+              </label>
+              <button type="button" class="btn btn-danger discount-del-btn" data-del-guest="${idx}">Quitar</button>
+            </div>
           </div>
-          <div class="rule-row-inline" style="justify-content:space-between;">
-            <label style="display:flex;align-items:center;gap:8px;cursor:pointer;font-weight:700;">
-              <input type="checkbox" style="width:22px;height:22px;" data-guest-idx="${idx}" data-guest-field="active" ${r.active ? 'checked' : ''} /> Activo
-            </label>
-            <button type="button" class="btn btn-danger" data-del-guest="${idx}">Quitar</button>
-          </div>
-        </div>
-      `).join('')}
+        `).join('')
+      }
     </div>
 
     <div style="display:flex;flex-direction:column;gap:10px;">
@@ -554,37 +941,54 @@ function renderCalculator() {
     state.calcInput.guests = Math.min(11, state.calcInput.guests + 1);
     renderCalculator();
   };
+  document.getElementById('calc-with-pet').onchange = (e) => {
+    state.calcInput.withPet = e.target.checked;
+    renderCalculator();
+  };
 
   document.getElementById('calc-create-booking').onclick = () => {
     openBookingModal({
       houseId: state.calcInput.houseId,
       nights: state.calcInput.nights,
-      guestsCount: state.calcInput.guests
+      guestsCount: state.calcInput.guests,
+      withPet: state.calcInput.withPet
     });
   };
 
+  // Inputs de dinero en Precios (con separadores de miles)
   mainEl.querySelectorAll('[data-rate-house]').forEach(inp => {
+    bindMoneyInputFormatting(inp, (num) => {
+      cfg.houses[inp.dataset.rateHouse][inp.dataset.rateField] = num;
+    });
+    inp.onchange = () => renderCalculator();
+  });
+  mainEl.querySelectorAll('[data-rate-house-num]').forEach(inp => {
     inp.onchange = () => {
-      cfg.houses[inp.dataset.rateHouse][inp.dataset.rateField] = Math.max(0, Number(inp.value) || 0);
+      cfg.houses[inp.dataset.rateHouseNum][inp.dataset.rateField] = Math.min(11, Math.max(0, Number(inp.value) || 0));
       renderCalculator();
     };
   });
-  document.getElementById('cfg-deposit-pct').onchange = (e) => {
-    cfg.suggestedDepositPercent = Math.min(100, Math.max(0, Number(e.target.value) || 0));
-    renderCalculator();
-  };
-  document.getElementById('cfg-combine-mode').onchange = (e) => {
-    cfg.combineMode = e.target.value;
-    renderCalculator();
-  };
 
+  const petExtraInp = document.getElementById('cfg-pet-extra');
+  bindMoneyInputFormatting(petExtraInp, (num) => {
+    cfg.petExtraARS = num;
+  });
+  petExtraInp.onchange = () => renderCalculator();
+
+  // Descuentos por noches
+  mainEl.querySelectorAll('[data-toggle-day]').forEach(btn => {
+    btn.onclick = () => {
+      const i = Number(btn.dataset.toggleDay);
+      cfg.dayDiscounts[i].active = !cfg.dayDiscounts[i].active;
+      renderCalculator();
+    };
+  });
   mainEl.querySelectorAll('[data-day-idx]').forEach(inp => {
     inp.onchange = () => {
       const i = Number(inp.dataset.dayIdx);
       const f = inp.dataset.dayField;
-      if (f === 'active') cfg.dayDiscounts[i][f] = inp.checked;
-      else if (f === 'label') cfg.dayDiscounts[i][f] = inp.value;
-      else cfg.dayDiscounts[i][f] = Math.max(0, Number(inp.value) || 0);
+      cfg.dayDiscounts[i][f] = Math.max(0, Number(inp.value) || 0);
+      cfg.dayDiscounts[i].label = describeDayRule(cfg.dayDiscounts[i]);
       renderCalculator();
     };
   });
@@ -595,17 +999,27 @@ function renderCalculator() {
     };
   });
   document.getElementById('btn-add-day-rule').onclick = () => {
-    cfg.dayDiscounts.push({ id: 'd-' + Date.now(), minNights: 5, percent: 8, label: 'Descuento por días', active: true });
+    const newRule = { id: 'd-' + Date.now(), minNights: 5, percent: 8, label: '', active: true };
+    newRule.label = describeDayRule(newRule);
+    cfg.dayDiscounts.push(newRule);
     renderCalculator();
   };
 
+  // Descuentos por personas
+  mainEl.querySelectorAll('[data-toggle-guest]').forEach(btn => {
+    btn.onclick = () => {
+      const i = Number(btn.dataset.toggleGuest);
+      cfg.guestDiscounts[i].active = !cfg.guestDiscounts[i].active;
+      renderCalculator();
+    };
+  });
   mainEl.querySelectorAll('[data-guest-idx]').forEach(inp => {
     inp.onchange = () => {
       const i = Number(inp.dataset.guestIdx);
       const f = inp.dataset.guestField;
-      if (f === 'active') cfg.guestDiscounts[i][f] = inp.checked;
-      else if (f === 'label' || f === 'operator') cfg.guestDiscounts[i][f] = inp.value;
+      if (f === 'operator') cfg.guestDiscounts[i][f] = inp.value;
       else cfg.guestDiscounts[i][f] = Math.max(0, Number(inp.value) || 0);
+      cfg.guestDiscounts[i].label = describeGuestRule(cfg.guestDiscounts[i]);
       renderCalculator();
     };
   });
@@ -616,7 +1030,9 @@ function renderCalculator() {
     };
   });
   document.getElementById('btn-add-guest-rule').onclick = () => {
-    cfg.guestDiscounts.push({ id: 'g-' + Date.now(), operator: 'lte', guests: 3, percent: 5, label: 'Descuento por personas', active: true });
+    const newRule = { id: 'g-' + Date.now(), operator: 'lte', guests: 3, percent: 5, label: '', active: true };
+    newRule.label = describeGuestRule(newRule);
+    cfg.guestDiscounts.push(newRule);
     renderCalculator();
   };
 
@@ -630,34 +1046,49 @@ function renderCalculator() {
     state.pricingConfig = await savePricingConfig(createDefaultPricingConfig(), true);
     renderCalculator();
     showToast('Precios restaurados.', 'info');
+    tryAutoSync();
   };
 }
 
 // ============================================================================
-// 4. BASE DE DATOS DE RESERVAS
+// 4. BASE DE DATOS DE RESERVAS (con totales por moneda y respaldo discreto)
 // ============================================================================
 function renderDatabase() {
   const q = state.dbSearch.trim().toLowerCase();
   const filtered = state.bookings.filter(b => {
     if (state.dbFilterHouse !== 'all' && b.houseId !== state.dbFilterHouse) return false;
     if (q) {
-      const haystack = `${getGuestFullName(b)} ${b.notes || ''}`.toLowerCase();
+      const haystack = `${getGuestFullName(b)} ${b.bookingCode || ''} ${b.notes || ''}`.toLowerCase();
       if (!haystack.includes(q)) return false;
     }
     return true;
   });
 
-  const sumTotal = filtered.reduce((s, b) => s + (Number(b.pricing?.totalARS) || 0), 0);
-  const sumDeposit = filtered.reduce((s, b) => s + (Number(b.pricing?.depositARS) || 0), 0);
-  const sumBalance = filtered.reduce((s, b) => s + (Number(b.pricing?.balanceARS) || 0), 0);
+  // Agrupar totales por moneda
+  const totalsByCurrency = {};
+  for (const b of filtered) {
+    const { currency, total, deposit, balance } = getBookingAmounts(b);
+    if (!totalsByCurrency[currency]) {
+      totalsByCurrency[currency] = { total: 0, deposit: 0, balance: 0, count: 0 };
+    }
+    totalsByCurrency[currency].total += total;
+    totalsByCurrency[currency].deposit += deposit;
+    totalsByCurrency[currency].balance += balance;
+    totalsByCurrency[currency].count += 1;
+  }
+  const activeCurrencies = CURRENCIES.filter(c => totalsByCurrency[c.code]);
+  if (activeCurrencies.length === 0) {
+    totalsByCurrency.ARS = { total: 0, deposit: 0, balance: 0, count: 0 };
+    activeCurrencies.push(CURRENCY_MAP.ARS);
+  }
 
   mainEl.innerHTML = `
     <h2 class="section-title">Reservas Guardadas (${filtered.length})</h2>
 
     <div class="card">
       <div class="form-group">
-        <label class="field-label" for="db-search">Buscar por Nombre y Apellido</label>
-        <input type="search" id="db-search" class="input" placeholder="Escribí un nombre..." value="${esc(state.dbSearch)}" />
+        <label class="field-label" for="db-search">Buscar por Nombre o N° de Reserva</label>
+        <input type="search" id="db-search" class="input" placeholder="Ej. Lucía o TL-001..." value="${esc(state.dbSearch)}" />
       </div>
       <div class="form-group" style="margin-bottom:0;">
         <label class="field-label" for="db-house">Mostrar casa</label>
@@ -669,14 +1100,21 @@ function renderDatabase() {
     </div>
 
     <div class="card" style="background:var(--surface-alt);">
-      <div>Total: <strong>${formatARS(sumTotal)}</strong></div>
-      <div>Señas recibidas: <strong style="color:var(--oliva);">${formatARS(sumDeposit)}</strong></div>
-      <div>Falta cobrar: <strong style="color:var(--terracota);">${formatARS(sumBalance)}</strong></div>
+      ${activeCurrencies.map((curr, idx) => {
+        const t = totalsByCurrency[curr.code];
+        return `
+          <div class="currency-totals-block ${idx > 0 ? 'has-divider' : ''}">
+            ${activeCurrencies.length > 1 ? `<div class="currency-totals-heading">${esc(curr.label)} (${t.count})</div>` : ''}
+            <div>Total: <strong>${formatMoney(t.total, curr.code)}</strong></div>
+            <div>Señas / Pagos realizados: <strong style="color:var(--oliva);">${formatMoney(t.deposit, curr.code)}</strong></div>
+            <div>Falta cobrar: <strong style="color:var(--terracota);">${formatMoney(t.balance, curr.code)}</strong></div>
+          </div>
+        `;
+      }).join('')}
     </div>
 
-    <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-bottom:14px;">
-      <button class="btn btn-primary" id="db-new-btn">+ Nueva Reserva</button>
-      <button class="btn btn-outline" id="db-export-csv">Descargar Excel</button>
+    <div style="margin-bottom:14px;">
+      <button class="btn btn-primary btn-full" id="db-new-btn">+ Nueva Reserva</button>
     </div>
 
     <div class="db-cards">
@@ -685,43 +1123,69 @@ function renderDatabase() {
       ` : filtered.map(b => {
         const h = HOUSE_MAP[b.houseId];
         const fullName = getGuestFullName(b);
+        const { currency, total, deposit, balance } = getBookingAmounts(b);
         return `
           <article class="db-card" style="border-left-color:${h.color};">
             <div class="db-card-head">
-              <span class="vday-house-tag" style="background:${h.pillBg};color:${h.pillText};border-color:${h.pillBorder};">${esc(h.name)}</span>
+              <div class="vday-tags-group">
+                <span class="vday-house-tag" style="background:${h.pillBg};color:${h.pillText};border-color:${h.pillBorder};">${esc(h.name)}</span>
+                ${b.bookingCode ? `<span class="code-pill">${esc(b.bookingCode)}</span>` : ''}
+                ${b.isBooking ? `<span class="booking-badge">Booking</span>` : ''}
+                ${b.withPet ? `<span class="pet-badge">🐾 Mascota</span>` : ''}
+              </div>
               <span class="small muted">${b.syncStatus === 'pending' ? '● Guardado local' : '✓ Sincronizado'}</span>
             </div>
             <div style="font-size:1.2rem;font-weight:700;">${esc(fullName)}</div>
             <div>
               <strong>${formatShortDateAR(b.checkIn)}</strong> al <strong>${formatShortDateAR(b.checkOut)}</strong>
-              (${b.nights} noche${b.nights > 1 ? 's' : ''}) · <strong>${b.guestsCount}/11 personas</strong>
+              (${b.nights} noche${b.nights === 1 ? '' : 's'}) · <strong>${formatGuestsLabel(b.guestsCount)}</strong>
             </div>
             <div style="background:var(--surface-alt);padding:10px;border-radius:var(--radius-sm);">
-              <div>Total: <strong>${formatARS(b.pricing?.totalARS)}</strong></div>
-              <div>Seña: <strong style="color:var(--oliva);">${formatARS(b.pricing?.depositARS)}</strong> · Falta: <strong style="color:var(--terracota);">${formatARS(b.pricing?.balanceARS)}</strong></div>
+              <div>Total: <strong>${formatMoney(total, currency)}</strong></div>
+              <div>Seña / Pago realizado: <strong style="color:var(--oliva);">${formatMoney(deposit, currency)}</strong> · Falta: <strong style="color:var(--terracota);">${formatMoney(balance, currency)}</strong></div>
             </div>
             ${b.notes ? `<div class="small" style="color:var(--terracota);font-weight:700;">Nota: ${esc(b.notes)}</div>` : ''}
-            <div class="db-card-actions">
-              <button class="btn btn-outline" data-db-edit="${b.id}">Editar</button>
-              <button class="btn btn-danger" data-db-del="${b.id}">Borrar</button>
+            <div class="db-card-actions-wrap">
+              <button class="btn btn-olive btn-full" data-db-copy="${b.id}">Copiar información de reserva</button>
+              <div class="db-card-actions">
+                <button class="btn btn-outline" data-db-edit="${b.id}">Editar</button>
+                <button class="btn btn-danger" data-db-del="${b.id}">Borrar</button>
+              </div>
             </div>
           </article>
         `;
       }).join('')}
     </div>
+
+    <div class="discreet-backup-bar">
+      <button type="button" id="db-backup-json" class="discreet-backup-btn">Guardar copia de seguridad</button>
+    </div>
   `;
 
   document.getElementById('db-new-btn').onclick = () => openBookingModal();
   document.getElementById('db-search').oninput = (e) => {
+    const pos = e.target.selectionStart;
     state.dbSearch = e.target.value;
     renderDatabase();
+    const nextInp = document.getElementById('db-search');
+    if (nextInp) {
+      nextInp.focus();
+      if (pos !== null) nextInp.setSelectionRange(pos, pos);
+    }
   };
   document.getElementById('db-house').onchange = (e) => {
     state.dbFilterHouse = e.target.value;
     renderDatabase();
   };
-  document.getElementById('db-export-csv').onclick = () => exportCSV(filtered);
 
+  mainEl.querySelectorAll('[data-db-copy]').forEach(btn => {
+    btn.onclick = async () => {
+      const target = state.bookings.find(x => x.id === btn.dataset.dbCopy);
+      if (!target) return;
+      await copyBookingInfoForGuest(target);
+      renderDatabase();
+    };
+  });
   mainEl.querySelectorAll('[data-db-edit]').forEach(btn => {
     btn.onclick = () => openBookingModal({ bookingId: btn.dataset.dbEdit });
   });
@@ -735,124 +1199,8 @@ function renderDatabase() {
       tryAutoSync();
     };
   });
-}
 
-function exportCSV(rows) {
-  const header = ['Casa', 'Nombre y Apellido', 'Personas', 'Entrada', 'Noches', 'Salida', 'Total ARS', 'Sena ARS', 'Saldo ARS', 'Notas', 'Cargado por'];
-  const csvRows = [header.join(';')];
-  for (const b of rows) {
-    const h = HOUSE_MAP[b.houseId]?.name || b.houseId;
-    const vals = [
-      h,
-      getGuestFullName(b),
-      b.guestsCount,
-      b.checkIn,
-      b.nights,
-      b.checkOut,
-      b.pricing?.totalARS || 0,
-      b.pricing?.depositARS || 0,
-      b.pricing?.balanceARS || 0,
-      (b.notes || '').replace(/[\r\n;]+/g, ' '),
-      b.updatedBy || ''
-    ].map(v => `"${String(v).replace(/"/g, '""')}"`);
-    csvRows.push(vals.join(';'));
-  }
-  const blob = new Blob(['\ufeff' + csvRows.join('\n')], { type: 'text/csv;charset=utf-8;' });
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement('a');
-  a.href = url;
-  a.download = `el-tranco-reservas-${todayISO()}.csv`;
-  a.click();
-  URL.revokeObjectURL(url);
-}
-
-// ============================================================================
-// 5. EQUIPO Y SINCRONIZACIÓN OFFLINE
-// ============================================================================
-function renderSync() {
-  const pendingCount = state.bookings.filter(b => b.syncStatus === 'pending').length;
-  const sc = state.syncConfig || {};
-
-  const sqlSetup = `create table if not exists public.el_tranco_bookings (
-  id text primary key,
-  house_id text not null,
-  check_in text not null,
-  updated_at text not null,
-  deleted boolean default false,
-  payload jsonb not null
-);
-create table if not exists public.el_tranco_settings (
-  id text primary key,
-  updated_at text not null,
-  payload jsonb not null
-);
-alter table public.el_tranco_bookings enable row level security;
-alter table public.el_tranco_settings enable row level security;
-create policy "equipo_all_bookings" on public.el_tranco_bookings for all to anon, authenticated using (true) with check (true);
-create policy "equipo_all_settings" on public.el_tranco_settings for all to anon, authenticated using (true) with check (true);
-grant usage on schema public to anon, authenticated;
-grant select, insert, update, delete on public.el_tranco_bookings to anon, authenticated;
-grant select, insert, update, delete on public.el_tranco_settings to anon, authenticated;`;
-
-  mainEl.innerHTML = `
-    <h2 class="section-title">Equipo y Modo Sin Internet</h2>
-
-    <div class="card">
-      <div class="form-group">
-        <label class="field-label" for="sync-operator">Tu nombre (para saber quién anotó cada reserva)</label>
-        <input type="text" id="sync-operator" class="input" value="${esc(state.operatorName)}" placeholder="Ej. Marta / Juan" />
-      </div>
-      <button class="btn btn-dark btn-full" id="btn-save-operator">Guardar mi nombre</button>
-    </div>
-
-    <div class="card">
-      <h3 class="module-card-title">Copia de seguridad en este dispositivo</h3>
-      <div class="alert alert-info">
-        Reservas guardadas acá: <strong>${state.bookings.length}</strong><br>
-        Cambios sin subir todavía: <strong>${pendingCount}</strong>
-      </div>
-      <p class="muted" style="margin:0 0 12px;">
-        Podés guardar las reservas sin internet. Si querés pasarlas a otro teléfono, guardá el archivo y abrilo en el otro celular.
-      </p>
-      <div style="display:flex;flex-direction:column;gap:10px;">
-        <button class="btn btn-primary btn-full" id="btn-export-json">Guardar / Compartir archivo de respaldo</button>
-        <label class="btn btn-outline btn-full" style="cursor:pointer;">
-          Cargar archivo de otro teléfono
-          <input type="file" id="input-import-json" accept=".json,application/json" class="hidden" />
-        </label>
-      </div>
-    </div>
-
-    <div class="card">
-      <h3 class="module-card-title">Sincronización automática por internet (Supabase)</h3>
-      <p class="muted" style="margin:0 0 12px;">
-        Cuando todos los celulares tienen estos datos cargados, las reservas se actualizan solas apenas vuelve la señal.
-      </p>
-      <div class="form-group">
-        <label class="field-label" for="sb-url">Dirección del proyecto (URL)</label>
-        <input type="url" id="sb-url" class="input" placeholder="https://tuproyecto.supabase.co" value="${esc(sc.supabaseUrl || '')}" />
-      </div>
-      <div class="form-group">
-        <label class="field-label" for="sb-key">Clave pública (Anon Key)</label>
-        <input type="password" id="sb-key" class="input" placeholder="eyJhbGciOi..." value="${esc(sc.supabaseAnonKey || '')}" />
-      </div>
-      <button class="btn btn-olive btn-full" id="btn-save-sync-cfg">Guardar y Sincronizar ahora</button>
-      ${sc.lastSyncAt ? `<p class="small muted" style="margin:10px 0 0;">Última actualización: ${new Date(sc.lastSyncAt).toLocaleString('es-AR')}</p>` : ''}
-
-      <details style="margin-top:14px;">
-        <summary style="cursor:pointer;font-weight:700;color:var(--terracota);">Ver código SQL para crear la base en Supabase</summary>
-        <pre class="code-block" style="margin-top:8px;">${esc(sqlSetup)}</pre>
-      </details>
-    </div>
-  `;
-
-  document.getElementById('btn-save-operator').onclick = async () => {
-    await setOperatorName(document.getElementById('sync-operator').value);
-    state.operatorName = await getOperatorName();
-    showToast(`Guardado: ${state.operatorName}`, 'success');
-  };
-
-  document.getElementById('btn-export-json').onclick = async () => {
+  document.getElementById('db-backup-json').onclick = async () => {
     const bundle = await exportBackupBundle();
     const jsonStr = JSON.stringify(bundle, null, 2);
     const fileName = `el-tranco-respaldo-${todayISO()}.json`;
@@ -860,10 +1208,7 @@ grant select, insert, update, delete on public.el_tranco_settings to anon, authe
 
     if (navigator.canShare && navigator.canShare({ files: [file] })) {
       try {
-        await navigator.share({
-          title: 'Respaldo El Tranco',
-          files: [file]
-        });
+        await navigator.share({ title: 'Respaldo El Tranco', files: [file] });
         return;
       } catch {
         // Fallback a descarga
@@ -875,43 +1220,13 @@ grant select, insert, update, delete on public.el_tranco_settings to anon, authe
     a.download = fileName;
     a.click();
     URL.revokeObjectURL(url);
-    showToast('Archivo de respaldo descargado.', 'success');
-  };
-
-  document.getElementById('input-import-json').onchange = async (e) => {
-    const file = e.target.files?.[0];
-    if (!file) return;
-    try {
-      const text = await file.text();
-      const res = await importBackupBundle(JSON.parse(text));
-      await refreshData();
-      renderSync();
-      showToast(`Listo: ${res.added} nuevas y ${res.updated} actualizadas.`, 'success');
-    } catch (err) {
-      showToast(err.message || 'No se pudo leer el archivo.', 'error');
-    }
-  };
-
-  document.getElementById('btn-save-sync-cfg').onclick = async () => {
-    const supabaseUrl = document.getElementById('sb-url').value.trim();
-    const supabaseAnonKey = document.getElementById('sb-key').value.trim();
-    await saveSyncConfig({ ...state.syncConfig, supabaseUrl, supabaseAnonKey });
-    state.syncConfig = await getSyncConfig();
-    try {
-      const res = await syncWithCloud();
-      await refreshData();
-      renderSync();
-      if (res.ok) {
-        showToast(`Sincronizado: ${res.pushed} subidas, ${res.pulled} recibidas.`, 'success');
-      } else {
-        showToast(res.message, 'info');
-      }
-    } catch (err) {
-      showToast(err.message, 'error');
-    }
+    showToast('Copia de seguridad descargada.', 'success');
   };
 }
 
+// ============================================================================
+// SINCRONIZACIÓN AUTOMÁTICA EN SEGUNDO PLANO
+// ============================================================================
 async function tryAutoSync() {
   if (!navigator.onLine) return;
   const sc = state.syncConfig || {};
@@ -920,7 +1235,8 @@ async function tryAutoSync() {
     const res = await syncWithCloud();
     if (res.ok) {
       await refreshData();
-      updateConnectionIndicator();
+      if (res.pulled > 0) render();
+      else updateConnectionIndicator();
     }
   } catch (err) {
     console.warn('Auto-sync diferido:', err);
@@ -930,17 +1246,84 @@ async function tryAutoSync() {
 // ============================================================================
 // MODAL SIMPLE DE RESERVA
 // ============================================================================
+function renderModalCurrencyPicker() {
+  const container = document.getElementById('f-currency-picker');
+  container.innerHTML = CURRENCIES.map(c => {
+    const active = c.code === state.modalCurrency;
+    return `
+      <button type="button" class="currency-option ${active ? 'selected' : ''}" data-currency="${c.code}">
+        ${esc(c.label)} (${esc(c.symbol)})
+      </button>
+    `;
+  }).join('');
+
+  container.querySelectorAll('.currency-option').forEach(btn => {
+    btn.onclick = () => {
+      const prevCurrency = state.modalCurrency;
+      const nextCurrency = btn.dataset.currency;
+      if (prevCurrency === nextCurrency) return;
+
+      state.modalCurrency = nextCurrency;
+      renderModalCurrencyPicker();
+      updateCurrencySymbols();
+      updatePetHint();
+
+      // En Opción A (sin conversión): si veníamos con precio sugerido automático en ARS
+      // y cambiamos a otra moneda, limpiamos el Total para que escriban en esa moneda.
+      if (nextCurrency === 'ARS') {
+        if (!state.modalPricingManualOverride) {
+          applySuggestedARSPrice();
+        } else {
+          updateModalBalance();
+        }
+      } else {
+        if (!state.modalPricingManualOverride) {
+          document.getElementById('f-total-ars').value = '';
+        }
+        updateModalBalance();
+      }
+    };
+  });
+}
+
+function updateCurrencySymbols() {
+  const curr = CURRENCY_MAP[state.modalCurrency] || CURRENCY_MAP.ARS;
+  document.getElementById('f-total-currency-sym').textContent = curr.symbol;
+  document.getElementById('f-deposit-currency-sym').textContent = curr.symbol;
+}
+
+function updatePetHint() {
+  const petExtraVal = Math.max(0, Math.round(Number(state.pricingConfig?.petExtraARS ?? 10000) || 0));
+  const hintEl = document.getElementById('f-pet-extra-hint');
+  if (state.modalCurrency === 'ARS') {
+    hintEl.textContent = `+ ${formatARS(petExtraVal)} por estadía`;
+  } else {
+    hintEl.textContent = 'Se anota en la reserva';
+  }
+}
+
+function updateBookingToggleUI() {
+  const btn = document.getElementById('f-booking-toggle');
+  const stateLabel = document.getElementById('f-booking-toggle-state');
+  btn.classList.toggle('is-active', state.modalIsBooking);
+  btn.setAttribute('aria-pressed', state.modalIsBooking ? 'true' : 'false');
+  stateLabel.textContent = state.modalIsBooking ? 'Sí (viene por Booking)' : 'No (reserva directa)';
+}
+
 function openBookingModal(prefill = {}) {
   const existing = prefill.bookingId ? state.bookings.find(b => b.id === prefill.bookingId) : null;
 
   document.getElementById('f-error-box').classList.add('hidden');
   document.getElementById('f-booking-id').value = existing?.id || '';
-  document.getElementById('booking-modal-title').textContent = existing ? 'Editar Reserva' : 'Nueva Reserva';
+  document.getElementById('booking-modal-title').textContent = existing
+    ? `Editar Reserva${existing.bookingCode ? ` (${existing.bookingCode})` : ''}`
+    : 'Nueva Reserva';
 
   const selectedHouse = existing?.houseId || prefill.houseId || HOUSES[0].id;
   renderModalHousePicker(selectedHouse);
 
-  const checkIn = existing?.checkIn || prefill.checkIn || todayISO();
+  const rawCheckIn = existing?.checkIn || prefill.checkIn || todayISO();
+  const checkIn = existing ? rawCheckIn : clampDateToMin(rawCheckIn, MIN_BOOKING_DATE);
   const nights = existing?.nights || prefill.nights || 2;
   const guestsCount = Math.min(MAX_GUESTS_PER_HOUSE, Math.max(1, existing?.guestsCount || prefill.guestsCount || 2));
 
@@ -950,15 +1333,33 @@ function openBookingModal(prefill = {}) {
 
   document.getElementById('f-full-name').value = existing ? getGuestFullName(existing) : '';
   document.getElementById('f-guests-count').value = guestsCount;
+  const petCheckbox = document.getElementById('f-with-pet');
+  petCheckbox.checked = existing ? !!existing.withPet : !!prefill.withPet;
+  petCheckbox.closest('.check-card')?.classList.toggle('is-checked', petCheckbox.checked);
   document.getElementById('f-notes').value = existing?.notes || '';
 
-  state.modalPricingManualOverride = !!existing;
+  state.modalIsBooking = existing ? !!existing.isBooking : false;
+  updateBookingToggleUI();
+
   if (existing) {
-    document.getElementById('f-total-ars').value = existing.pricing?.totalARS ?? 0;
-    document.getElementById('f-deposit-ars').value = existing.pricing?.depositARS ?? 0;
-    updateModalBreakdownPreview(false);
+    const { currency, total, deposit } = getBookingAmounts(existing);
+    state.modalCurrency = currency;
+    state.modalPricingManualOverride = true;
+    renderModalCurrencyPicker();
+    updateCurrencySymbols();
+    updatePetHint();
+    document.getElementById('f-total-ars').value = formatNumberWithDots(total);
+    document.getElementById('f-deposit-ars').value = formatNumberWithDots(deposit);
+    updateModalBalance();
   } else {
-    updateModalBreakdownPreview(true);
+    state.modalCurrency = 'ARS';
+    state.modalPricingManualOverride = false;
+    renderModalCurrencyPicker();
+    updateCurrencySymbols();
+    updatePetHint();
+    // Seña / Pago realizado empieza en 0
+    document.getElementById('f-deposit-ars').value = '0';
+    applySuggestedARSPrice();
   }
 
   const delBtn = document.getElementById('btn-delete-booking');
@@ -993,7 +1394,9 @@ function renderModalHousePicker(selectedId) {
   container.querySelectorAll('.house-option').forEach(btn => {
     btn.onclick = () => {
       renderModalHousePicker(btn.dataset.houseId);
-      updateModalBreakdownPreview(!state.modalPricingManualOverride);
+      if (state.modalCurrency === 'ARS' && !state.modalPricingManualOverride) {
+        applySuggestedARSPrice();
+      }
     };
   });
 }
@@ -1006,36 +1409,34 @@ function syncCheckoutDisplay() {
   document.getElementById('f-checkout-label').textContent = formatLongDateAR(checkOut);
 }
 
-function updateModalBreakdownPreview(overwriteInputs = false) {
+function applySuggestedARSPrice() {
+  if (state.modalCurrency !== 'ARS') {
+    updateModalBalance();
+    return null;
+  }
   const houseId = getSelectedModalHouse();
   const nights = Math.max(1, Number(document.getElementById('f-nights').value) || 1);
   const guests = Math.min(MAX_GUESTS_PER_HOUSE, Math.max(1, Number(document.getElementById('f-guests-count').value) || 1));
+  const withPet = document.getElementById('f-with-pet').checked;
 
   const q = calculateStayPrice({
     houseId,
     nights,
     guests,
+    withPet,
     pricingConfig: state.pricingConfig
   });
 
-  document.getElementById('f-calc-breakdown').innerHTML = `
-    Sugerido por tarifario: <strong>${formatARS(q.totalARS)}</strong>
-    (${q.nights} noche/s · ${q.guests} pers.${q.combinedDiscountPercent > 0 ? ` · ${q.combinedDiscountPercent}% desc.` : ''})
-  `;
-
-  if (overwriteInputs) {
-    document.getElementById('f-total-ars').value = q.totalARS;
-    document.getElementById('f-deposit-ars').value = q.suggestedDepositARS;
-  }
+  document.getElementById('f-total-ars').value = formatNumberWithDots(q.totalARS);
   updateModalBalance();
   return q;
 }
 
 function updateModalBalance() {
-  const total = Math.max(0, Number(document.getElementById('f-total-ars').value) || 0);
-  const deposit = Math.max(0, Number(document.getElementById('f-deposit-ars').value) || 0);
+  const total = parseMoneyInput(document.getElementById('f-total-ars').value);
+  const deposit = parseMoneyInput(document.getElementById('f-deposit-ars').value);
   const balance = Math.max(0, total - deposit);
-  document.getElementById('f-balance-ars').textContent = formatARS(balance);
+  document.getElementById('f-balance-ars').textContent = formatMoney(balance, state.modalCurrency);
 }
 
 // ============================================================================
@@ -1054,15 +1455,38 @@ function bindGlobalEvents() {
     if (e.target === modalEl) closeBookingModal();
   };
 
+  // Modal de éxito con confeti
+  document.getElementById('btn-success-close').onclick = closeSuccessModal;
+  successModalEl.onclick = (e) => {
+    if (e.target === successModalEl) closeSuccessModal();
+  };
+  document.getElementById('btn-success-copy').onclick = async () => {
+    if (!state.lastSavedBooking) return;
+    await copyBookingInfoForGuest(state.lastSavedBooking);
+    const btn = document.getElementById('btn-success-copy');
+    btn.textContent = '✓ ¡Información copiada!';
+  };
+
+  const recalcIfAuto = () => {
+    if (state.modalCurrency === 'ARS' && !state.modalPricingManualOverride) {
+      applySuggestedARSPrice();
+    }
+  };
+
   document.getElementById('f-checkin').onchange = () => {
+    const inp = document.getElementById('f-checkin');
+    if (inp.value && inp.value < MIN_BOOKING_DATE) {
+      inp.value = MIN_BOOKING_DATE;
+      showToast('Las reservas comienzan a partir de diciembre de 2026.', 'info');
+    }
     syncCheckoutDisplay();
-    if (!state.modalPricingManualOverride) updateModalBreakdownPreview(true);
+    recalcIfAuto();
   };
   document.getElementById('f-nights').onchange = () => {
     const inp = document.getElementById('f-nights');
     inp.value = Math.min(90, Math.max(1, Number(inp.value) || 1));
     syncCheckoutDisplay();
-    if (!state.modalPricingManualOverride) updateModalBreakdownPreview(true);
+    recalcIfAuto();
   };
   document.getElementById('f-checkout').onchange = () => {
     const checkIn = document.getElementById('f-checkin').value;
@@ -1071,7 +1495,7 @@ function bindGlobalEvents() {
     if (diff >= 1) {
       document.getElementById('f-nights').value = diff;
       syncCheckoutDisplay();
-      if (!state.modalPricingManualOverride) updateModalBreakdownPreview(true);
+      recalcIfAuto();
     } else {
       showToast('La fecha de salida debe ser después de la entrada.', 'error');
       syncCheckoutDisplay();
@@ -1081,13 +1505,13 @@ function bindGlobalEvents() {
     const inp = document.getElementById('f-nights');
     inp.value = Math.max(1, (Number(inp.value) || 1) - 1);
     syncCheckoutDisplay();
-    if (!state.modalPricingManualOverride) updateModalBreakdownPreview(true);
+    recalcIfAuto();
   };
   document.getElementById('btn-nights-plus').onclick = () => {
     const inp = document.getElementById('f-nights');
     inp.value = Math.min(90, (Number(inp.value) || 1) + 1);
     syncCheckoutDisplay();
-    if (!state.modalPricingManualOverride) updateModalBreakdownPreview(true);
+    recalcIfAuto();
   };
 
   const applyGuestsChange = () => {
@@ -1098,7 +1522,7 @@ function bindGlobalEvents() {
       showToast('Máximo 11 personas por casa.', 'info');
     }
     inp.value = Math.max(1, v);
-    if (!state.modalPricingManualOverride) updateModalBreakdownPreview(true);
+    recalcIfAuto();
   };
 
   document.getElementById('f-guests-count').onchange = applyGuestsChange;
@@ -1113,51 +1537,67 @@ function bindGlobalEvents() {
     applyGuestsChange();
   };
 
-  document.getElementById('btn-apply-calc').onclick = () => {
-    state.modalPricingManualOverride = false;
-    updateModalBreakdownPreview(true);
-    showToast('Precio calculado.', 'info');
+  document.getElementById('f-with-pet').onchange = (e) => {
+    e.target.closest('.check-card')?.classList.toggle('is-checked', e.target.checked);
+    recalcIfAuto();
   };
 
-  document.getElementById('f-total-ars').oninput = () => {
+  document.getElementById('f-booking-toggle').onclick = () => {
+    state.modalIsBooking = !state.modalIsBooking;
+    updateBookingToggleUI();
+  };
+
+  // Separadores de miles al escribir en Total y Seña / Pago realizado
+  bindMoneyInputFormatting(document.getElementById('f-total-ars'), () => {
     state.modalPricingManualOverride = true;
     updateModalBalance();
-  };
-  document.getElementById('f-deposit-ars').oninput = () => {
-    state.modalPricingManualOverride = true;
+  });
+  bindMoneyInputFormatting(document.getElementById('f-deposit-ars'), () => {
     updateModalBalance();
-  };
+  });
 
   formEl.onsubmit = async (e) => {
     e.preventDefault();
     const errBox = document.getElementById('f-error-box');
     errBox.classList.add('hidden');
 
+    const existingId = document.getElementById('f-booking-id').value;
+    const isNewBooking = !existingId;
     const houseId = getSelectedModalHouse();
     const nights = Math.max(1, Number(document.getElementById('f-nights').value) || 1);
     const guestsCount = Math.min(MAX_GUESTS_PER_HOUSE, Math.max(1, Number(document.getElementById('f-guests-count').value) || 1));
-    const totalARS = Math.max(0, Number(document.getElementById('f-total-ars').value) || 0);
-    const depositARS = Math.max(0, Number(document.getElementById('f-deposit-ars').value) || 0);
-    const balanceARS = Math.max(0, totalARS - depositARS);
+    const withPet = document.getElementById('f-with-pet').checked;
+    const totalAmount = parseMoneyInput(document.getElementById('f-total-ars').value);
+    const depositAmount = parseMoneyInput(document.getElementById('f-deposit-ars').value);
+    const balanceAmount = Math.max(0, totalAmount - depositAmount);
 
     const calcSnapshot = calculateStayPrice({
       houseId,
       nights,
       guests: guestsCount,
+      withPet,
       pricingConfig: state.pricingConfig
     });
 
     const draft = {
-      id: document.getElementById('f-booking-id').value || undefined,
+      id: existingId || undefined,
       houseId,
       checkIn: document.getElementById('f-checkin').value,
       nights,
       guestsCount,
       guestName: document.getElementById('f-full-name').value,
+      withPet,
+      isBooking: state.modalIsBooking,
+      currency: state.modalCurrency,
       pricing: {
-        totalARS,
-        depositARS,
-        balanceARS,
+        currency: state.modalCurrency,
+        total: totalAmount,
+        deposit: depositAmount,
+        balance: balanceAmount,
+        totalARS: totalAmount,
+        depositARS: depositAmount,
+        balanceARS: balanceAmount,
+        petExtraARS: withPet ? calcSnapshot.petExtraARS : 0,
         dayDiscountPercent: calcSnapshot.dayDiscountPercent,
         guestDiscountPercent: calcSnapshot.guestDiscountPercent,
         baseNightlyRate: calcSnapshot.baseNightlyRate
@@ -1166,15 +1606,20 @@ function bindGlobalEvents() {
     };
 
     try {
-      await saveBooking(draft);
+      const saved = await saveBooking(draft);
       await refreshData();
       closeBookingModal();
       render();
-      showToast(
-        navigator.onLine ? 'Reserva guardada.' : 'Sin internet: guardada en este teléfono.',
-        'success'
-      );
       tryAutoSync();
+
+      if (isNewBooking) {
+        openSuccessModal(saved);
+      } else {
+        showToast(
+          navigator.onLine ? 'Reserva actualizada.' : 'Sin internet: cambio guardado en este teléfono.',
+          'success'
+        );
+      }
     } catch (err) {
       errBox.textContent = err.message || 'Revisá los datos.';
       errBox.classList.remove('hidden');

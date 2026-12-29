@@ -1,4 +1,4 @@
-import { DEFAULT_SYNC_CONFIG, MAX_GUESTS_PER_HOUSE, HOUSE_MAP } from './constants.js';
+import { DEFAULT_SYNC_CONFIG, MAX_GUESTS_PER_HOUSE, HOUSE_MAP, MIN_BOOKING_DATE, CURRENCY_MAP } from './constants.js';
 import { addDaysISO, rangesOverlap } from './dates.js';
 import { createDefaultPricingConfig } from './pricing.js';
 
@@ -191,6 +191,7 @@ export async function getPricingConfig() {
   return {
     ...def,
     ...saved,
+    petExtraARS: saved.petExtraARS !== undefined ? Number(saved.petExtraARS) : def.petExtraARS,
     houses: { ...def.houses, ...(saved.houses || {}) }
   };
 }
@@ -230,6 +231,36 @@ export async function getAllBookings({ includeDeleted = false } = {}) {
     .sort((a, b) => (a.checkIn > b.checkIn ? 1 : a.checkIn < b.checkIn ? -1 : 0));
 }
 
+export function getBookingCurrency(booking) {
+  const code = booking?.currency || booking?.pricing?.currency || 'ARS';
+  return CURRENCY_MAP[code] ? code : 'ARS';
+}
+
+export function getBookingAmounts(booking) {
+  const currency = getBookingCurrency(booking);
+  const p = booking?.pricing || {};
+  const total = Math.max(0, Math.round(Number(p.total ?? p.totalARS ?? 0) || 0));
+  const deposit = Math.max(0, Math.round(Number(p.deposit ?? p.depositARS ?? 0) || 0));
+  const balance = Math.max(0, total - deposit);
+  return { currency, total, deposit, balance };
+}
+
+export function generateBookingCode(houseId, existingBookings = []) {
+  const prefix = HOUSE_MAP[houseId]?.code || 'ET';
+  const regex = new RegExp(`^${prefix}-(\\d+)$`, 'i');
+  let maxNum = 0;
+  for (const b of existingBookings) {
+    const code = b?.bookingCode || '';
+    const m = code.match(regex);
+    if (m) {
+      const n = parseInt(m[1], 10);
+      if (n > maxNum) maxNum = n;
+    }
+  }
+  const nextNum = maxNum + 1;
+  return `${prefix}-${String(nextNum).padStart(3, '0')}`;
+}
+
 export function validateBooking(booking, existingBookings = []) {
   const errors = [];
   if (!HOUSE_MAP[booking.houseId]) {
@@ -245,6 +276,8 @@ export function validateBooking(booking, existingBookings = []) {
   }
   if (!booking.checkIn) {
     errors.push('Elegí la fecha de ingreso (primera noche).');
+  } else if (booking.checkIn < MIN_BOOKING_DATE) {
+    errors.push('Las fechas deben ser a partir de diciembre de 2026.');
   }
   const nights = Number(booking.nights);
   if (!Number.isInteger(nights) || nights < 1) {
@@ -277,19 +310,39 @@ export async function saveBooking(draft) {
   const existing = draft.id ? existingAll.find(b => b.id === draft.id) : null;
   const nights = Math.max(1, Math.floor(Number(draft.nights) || 1));
   const checkOut = addDaysISO(draft.checkIn, nights);
+  const currency = CURRENCY_MAP[draft.currency] ? draft.currency : 'ARS';
+
+  const totalAmount = Math.max(0, Math.round(Number(draft.pricing?.total ?? draft.pricing?.totalARS ?? 0) || 0));
+  const depositAmount = Math.max(0, Math.round(Number(draft.pricing?.deposit ?? draft.pricing?.depositARS ?? 0) || 0));
+  const balanceAmount = Math.max(0, totalAmount - depositAmount);
+
+  const expectedPrefix = `${HOUSE_MAP[draft.houseId]?.code || 'ET'}-`;
+  let bookingCode = existing?.bookingCode || draft.bookingCode || '';
+  if (!bookingCode || !bookingCode.startsWith(expectedPrefix)) {
+    bookingCode = generateBookingCode(draft.houseId, existingAll);
+  }
 
   const normalized = {
     id: draft.id || generateId(),
+    bookingCode,
     houseId: draft.houseId,
     checkIn: draft.checkIn,
     nights,
     checkOut,
     guestsCount: Math.min(MAX_GUESTS_PER_HOUSE, Math.max(1, Math.floor(Number(draft.guestsCount) || 1))),
     guestName: (draft.guestName || '').trim(),
+    withPet: !!draft.withPet,
+    isBooking: !!draft.isBooking,
+    currency,
     pricing: {
-      totalARS: Math.max(0, Math.round(Number(draft.pricing?.totalARS) || 0)),
-      depositARS: Math.max(0, Math.round(Number(draft.pricing?.depositARS) || 0)),
-      balanceARS: Math.max(0, Math.round(Number(draft.pricing?.balanceARS) || 0)),
+      currency,
+      total: totalAmount,
+      deposit: depositAmount,
+      balance: balanceAmount,
+      totalARS: totalAmount,
+      depositARS: depositAmount,
+      balanceARS: balanceAmount,
+      petExtraARS: Math.max(0, Math.round(Number(draft.pricing?.petExtraARS) || 0)),
       manualDiscountARS: Math.max(0, Math.round(Number(draft.pricing?.manualDiscountARS) || 0)),
       dayDiscountPercent: Number(draft.pricing?.dayDiscountPercent || 0),
       guestDiscountPercent: Number(draft.pricing?.guestDiscountPercent || 0),
@@ -313,6 +366,20 @@ export async function saveBooking(draft) {
 
   await idbPut(STORE_BOOKINGS, normalized);
   return normalized;
+}
+
+export async function ensureBookingCodePersisted(booking) {
+  if (!booking || booking.bookingCode) return booking;
+  const all = await getAllBookings({ includeDeleted: true });
+  const bookingCode = generateBookingCode(booking.houseId, all);
+  const updated = {
+    ...booking,
+    bookingCode,
+    updatedAt: new Date().toISOString(),
+    syncStatus: 'pending'
+  };
+  await idbPut(STORE_BOOKINGS, updated);
+  return updated;
 }
 
 export async function deleteBooking(id) {

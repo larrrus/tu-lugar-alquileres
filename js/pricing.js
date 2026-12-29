@@ -1,4 +1,4 @@
-import { HOUSES, MAX_GUESTS_PER_HOUSE } from './constants.js';
+import { HOUSES, MAX_GUESTS_PER_HOUSE, CURRENCY_MAP } from './constants.js';
 
 export function createDefaultPricingConfig() {
   return {
@@ -19,6 +19,7 @@ export function createDefaultPricingConfig() {
         extraGuestRate: 11000
       }
     },
+    petExtraARS: 10000,
     dayDiscounts: [
       { id: 'd-3', minNights: 3, percent: 5, label: 'Estadía corta (3+ noches)', active: true },
       { id: 'd-7', minNights: 7, percent: 10, label: 'Semana completa (7+ noches)', active: true },
@@ -34,13 +35,28 @@ export function createDefaultPricingConfig() {
   };
 }
 
-export function formatARS(amount) {
-  const safe = Math.round(Number(amount) || 0);
+export function formatNumberWithDots(amount) {
+  const safe = Math.max(0, Math.round(Number(amount) || 0));
   return new Intl.NumberFormat('es-AR', {
-    style: 'currency',
-    currency: 'ARS',
     maximumFractionDigits: 0
   }).format(safe);
+}
+
+export function parseMoneyInput(value) {
+  if (typeof value === 'number') return Math.max(0, Math.round(value));
+  const digits = String(value ?? '').replace(/[^\d]/g, '');
+  if (!digits) return 0;
+  return Math.max(0, parseInt(digits, 10) || 0);
+}
+
+export function formatMoney(amount, currencyCode = 'ARS') {
+  const curr = CURRENCY_MAP[currencyCode] || CURRENCY_MAP.ARS;
+  const formatted = formatNumberWithDots(amount);
+  return `${curr.symbol} ${formatted}`;
+}
+
+export function formatARS(amount) {
+  return formatMoney(amount, 'ARS');
 }
 
 /**
@@ -74,6 +90,7 @@ export function calculateStayPrice({
   houseId,
   nights,
   guests,
+  withPet = false,
   pricingConfig,
   manualDiscountARS = 0,
   depositARS = null
@@ -122,7 +139,10 @@ export function calculateStayPrice({
   }
 
   const safeManual = Math.max(0, Math.round(Number(manualDiscountARS) || 0));
-  const totalARS = Math.max(0, grossSubtotal - totalRuleDiscountARS - safeManual);
+  // El extra por mascota es único por estadía y no aplica a descuentos
+  const configuredPetExtra = Math.max(0, Math.round(Number(config.petExtraARS ?? 10000) || 0));
+  const petExtraARS = withPet ? configuredPetExtra : 0;
+  const totalARS = Math.max(0, grossSubtotal - totalRuleDiscountARS - safeManual) + petExtraARS;
 
   const suggestedPct = Math.min(100, Math.max(0, Number(config.suggestedDepositPercent ?? 30)));
   const suggestedDepositARS = Math.round(totalARS * (suggestedPct / 100));
@@ -135,6 +155,8 @@ export function calculateStayPrice({
     houseId,
     nights: safeNights,
     guests: safeGuests,
+    withPet: !!withPet,
+    petExtraARS,
     baseNightlyRate,
     includedGuests,
     extraGuestRate,

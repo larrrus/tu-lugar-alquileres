@@ -6,6 +6,18 @@ export const DEFAULT_SYNC_CONFIG = {
   autoSyncOnOnline: true
 };
 
+export const MIN_BOOKING_YEAR = 2026;
+export const MIN_BOOKING_MONTH = 11; // 0-indexed: 11 = Diciembre
+export const MIN_BOOKING_DATE = '2026-12-01';
+
+export const CURRENCIES = [
+  { code: 'ARS', label: 'Pesos ARG', shortLabel: 'ARS ($)', symbol: '$' },
+  { code: 'USD', label: 'Dólares', shortLabel: 'USD (US$)', symbol: 'US$' },
+  { code: 'CLP', label: 'Chilenos', shortLabel: 'CLP ($)', symbol: 'CLP $' }
+];
+
+export const CURRENCY_MAP = Object.fromEntries(CURRENCIES.map(c => [c.code, c]));
+
 export const HOUSES = [
   {
     id: 'bajada-poujardieu',
@@ -33,7 +45,7 @@ export const HOUSES = [
     id: 'tu-lugarcito',
     name: 'Tu Lugarcito',
     shortName: 'Lugarcito',
-    code: 'TLu',
+    code: 'TLC',
     color: '#373435',      // Negro sólido
     pillBg: '#373435',
     pillText: '#FFFFFF',

@@ -393,86 +393,62 @@ button, input, select, textarea {
   border: 1px solid rgba(0, 0, 0, 0.25);
 }
 
-/* Barra de Mes y Año con desplegables + flechas */
-.calendar-nav-card {
+/* Barra de Mes y Año con flechas izquierda y derecha */
+.calendar-month-header {
+  display: grid;
+  grid-template-columns: auto 1fr auto;
+  align-items: center;
+  gap: 10px;
   background: var(--surface);
   border: 2px solid var(--border);
   border-radius: var(--radius-md);
-  padding: 12px;
+  padding: 10px 12px;
+  margin-bottom: 10px;
+}
+
+.cal-month-title {
+  margin: 0;
+  text-align: center;
+  font-family: var(--font-serif);
+  font-size: 1.45rem;
+  font-weight: 700;
+  color: var(--negro);
+}
+
+.cal-nav-arrow {
+  min-width: 54px;
+  min-height: 48px;
+  padding: 8px 14px;
+  font-size: 1.2rem;
+}
+
+.cal-nav-arrow:disabled {
+  opacity: 0.35;
+  cursor: not-allowed;
+  box-shadow: none;
+  transform: none;
+}
+
+.calendar-top-actions {
+  display: grid;
+  grid-template-columns: auto 1fr;
+  gap: 8px;
   margin-bottom: 12px;
 }
 
-.cal-top-controls {
-  display: grid;
-  grid-template-columns: auto 1fr 1fr auto;
-  gap: 8px;
-  align-items: center;
-  margin-bottom: 10px;
-}
-
-@media (max-width: 520px) {
-  .cal-top-controls {
-    grid-template-columns: auto 1fr auto;
-  }
-  .cal-select-year {
-    grid-column: 1 / -1;
-  }
-}
-
-.cal-arrow-btn {
-  min-width: 48px;
-  padding: 10px 12px;
-}
-
-.cal-select {
-  min-height: 48px;
-  padding: 8px 10px;
-  border: 2px solid var(--border-strong);
-  border-radius: var(--radius-sm);
-  background: #FFFFFF;
-  color: var(--negro);
-  font-weight: 700;
-  font-size: 1rem;
-}
-
-.calendar-sub-actions {
-  display: flex;
-  gap: 8px;
-  flex-wrap: wrap;
-}
-
-.calendar-sub-actions .btn {
-  flex: 1;
-}
-
-/* Leyenda de alto contraste */
-.legend-strip {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 10px;
-  margin-bottom: 10px;
-  font-size: 0.92rem;
-  font-weight: 700;
-}
-
-.legend-item {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  padding: 4px 10px;
-  border-radius: var(--radius-xs);
-}
-
-/* Calendario CUADRADO (Lunes a Domingo) */
-.square-calendar {
-  display: grid;
-  grid-template-columns: repeat(7, minmax(0, 1fr));
-  border: 1.5px solid var(--negro);
+/* Calendario MENSUAL por semanas con barras continuas (check-in / check-out) */
+.month-calendar {
+  border: 2px solid var(--negro);
   border-radius: var(--radius-sm);
   overflow: hidden;
   background: var(--surface);
   box-shadow: var(--shadow-sm);
   width: 100%;
+}
+
+.month-weekdays {
+  display: grid;
+  grid-template-columns: repeat(7, minmax(0, 1fr));
 }
 
 .cal-weekday {
@@ -491,88 +467,230 @@ button, input, select, textarea {
   border-right: none;
 }
 
-.cal-cell {
-  aspect-ratio: 1 / 1.08;
-  min-width: 0;
-  min-height: 70px;
-  border-right: 1px solid var(--border-strong);
-  border-bottom: 1px solid var(--border-strong);
-  padding: 4px;
+.month-weeks {
   display: flex;
   flex-direction: column;
-  gap: 3px;
-  cursor: pointer;
-  background: var(--surface);
-  overflow: hidden;
-  text-align: left;
 }
 
-.cal-cell:nth-child(7n) {
+.cal-week-row {
+  position: relative;
+  border-bottom: 1.5px solid var(--border-strong);
+}
+
+.cal-week-row:last-child {
+  border-bottom: none;
+}
+
+.cal-week-bg {
+  position: absolute;
+  inset: 0;
+  display: grid;
+  grid-template-columns: repeat(7, minmax(0, 1fr));
+  z-index: 1;
+}
+
+.cal-day-cell {
+  border-right: 1px solid var(--border-strong);
+  padding: 4px 5px;
+  cursor: pointer;
+  background: var(--surface);
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  transition: background-color 0.12s ease;
+}
+
+.cal-day-cell:nth-child(7n) {
   border-right: none;
 }
 
-@media (min-width: 720px) {
-  .cal-cell {
-    aspect-ratio: 1 / 0.92;
-    min-height: 104px;
-    padding: 6px;
-  }
-}
-
-.cal-cell.out-month {
+.cal-day-cell.out-month {
   background: #ECE9E2;
   color: #7D7770;
 }
 
-.cal-cell.is-today {
-  background: #FFF9F5;
+.cal-day-cell.is-disabled-day {
+  background: #E6E2D9;
+  color: #A09A90;
+  cursor: default;
+}
+
+.cal-day-cell.is-today {
+  background: #FFF7F1;
   box-shadow: inset 0 0 0 3px var(--terracota);
 }
 
-.cal-cell.is-selected {
+.cal-day-cell.is-selected {
   box-shadow: inset 0 0 0 3px var(--negro);
-  background: #F9F6EE;
+  background: #F9F5EB;
 }
 
 .cal-day-num {
-  font-size: 0.95rem;
-  font-weight: 700;
-  line-height: 1.1;
-}
-
-.cal-events {
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-  width: 100%;
-}
-
-.cal-pill {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 2px;
-  width: 100%;
-  padding: 2px 5px;
-  border-radius: 4px;
-  font-size: 0.72rem;
+  font-size: 0.94rem;
   font-weight: 700;
   line-height: 1.15;
+  pointer-events: none;
+}
+
+.cal-week-bars {
+  position: relative;
+  z-index: 2;
+  pointer-events: none;
+  display: grid;
+  grid-template-columns: repeat(14, minmax(0, 1fr));
+  grid-auto-rows: 24px;
+  row-gap: 4px;
+  padding: 28px 0 7px;
+}
+
+.cal-span-bar {
+  pointer-events: auto;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  height: 24px;
+  min-width: 0;
+  padding: 0 7px;
+  font-size: 0.74rem;
+  font-weight: 700;
+  line-height: 1;
+  border: 1.5px solid transparent;
   overflow: hidden;
   white-space: nowrap;
-  border: 1.5px solid transparent;
+  cursor: pointer;
+  text-align: left;
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.14);
+}
+
+.cal-span-bar.cap-left {
+  border-top-left-radius: 999px;
+  border-bottom-left-radius: 999px;
+  margin-left: 3px;
+}
+
+.cal-span-bar.cap-right {
+  border-top-right-radius: 999px;
+  border-bottom-right-radius: 999px;
+  margin-right: 3px;
+}
+
+.cal-span-bar.cont-left {
+  border-left: none;
+  border-top-left-radius: 0;
+  border-bottom-left-radius: 0;
+  margin-left: 0;
+}
+
+.cal-span-bar.cont-right {
+  border-right: none;
+  border-top-right-radius: 0;
+  border-bottom-right-radius: 0;
+  margin-right: 0;
+}
+
+.cal-span-bar.is-stub {
+  padding: 0 2px;
+  opacity: 0.88;
+}
+
+.cal-span-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  min-width: 0;
+}
+
+.cal-booking-mini {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  width: 16px;
+  height: 16px;
+  border-radius: 3px;
+  background: #003580;
+  color: #FFFFFF;
+  font-size: 0.65rem;
+  font-weight: 700;
+  border: 1px solid rgba(255, 255, 255, 0.65);
 }
 
 @media (min-width: 720px) {
-  .cal-pill {
-    font-size: 0.8rem;
-    padding: 3px 5px;
+  .cal-week-bars {
+    grid-auto-rows: 26px;
+    padding: 31px 0 8px;
+  }
+  .cal-span-bar {
+    height: 26px;
+    font-size: 0.82rem;
+    padding: 0 9px;
   }
 }
 
-.cal-pill-text {
-  overflow: hidden;
-  text-overflow: ellipsis;
+.vday-checkout-note {
+  width: 100%;
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  text-align: left;
+  padding: 10px 12px;
+  border: 1.5px dashed var(--border-strong);
+  border-radius: var(--radius-sm);
+  background: var(--surface-alt);
+  color: var(--text);
+  font-size: 0.95rem;
+  cursor: pointer;
+}
+
+.vday-tags-group {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.code-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 3px 9px;
+  border-radius: var(--radius-xs);
+  background: var(--surface-alt);
+  border: 1.5px solid var(--border-strong);
+  color: var(--negro);
+  font-weight: 700;
+  font-size: 0.86rem;
+  letter-spacing: 0.03em;
+}
+
+.booking-badge,
+.booking-badge-sm {
+  display: inline-flex;
+  align-items: center;
+  padding: 3px 9px;
+  border-radius: var(--radius-xs);
+  background: #003580;
+  color: #FFFFFF;
+  font-weight: 700;
+  font-size: 0.84rem;
+  letter-spacing: 0.02em;
+}
+
+.booking-badge-sm {
+  padding: 2px 7px;
+  font-size: 0.78rem;
+}
+
+.pet-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 3px 9px;
+  border-radius: var(--radius-xs);
+  background: #FEF3C7;
+  border: 1.5px solid #D97706;
+  color: #78350F;
+  font-weight: 700;
+  font-size: 0.84rem;
 }
 
 /* Panel del día seleccionado debajo del calendario cuadrado */
@@ -985,7 +1103,389 @@ button, input, select, textarea {
   border-color: var(--oliva);
 }
 
-/* Navegación móvil inferior */
+/* Caja tildable grande (Mascota) y botón Booking */
+.check-card {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-height: 62px;
+  padding: 10px 14px;
+  border: 2px solid var(--border-strong);
+  border-radius: var(--radius-sm);
+  background: #FFFFFF;
+  cursor: pointer;
+  user-select: none;
+  transition: background-color 0.15s ease, border-color 0.15s ease;
+}
+
+.check-card.is-checked,
+.check-card:has(.check-card-input:checked) {
+  background: var(--oliva-soft);
+  border-color: var(--oliva);
+}
+
+.check-card-input {
+  position: absolute;
+  opacity: 0;
+  width: 1px;
+  height: 1px;
+  pointer-events: none;
+}
+
+.check-card-box {
+  width: 30px;
+  height: 30px;
+  flex-shrink: 0;
+  border-radius: 6px;
+  border: 2.5px solid var(--border-strong);
+  background: #FFFFFF;
+  color: transparent;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 1.25rem;
+  font-weight: 700;
+  transition: background-color 0.15s ease, border-color 0.15s ease, color 0.15s ease;
+}
+
+.check-card-input:checked + .check-card-box {
+  background: var(--oliva);
+  border-color: var(--oliva-dark);
+  color: #FFFFFF;
+}
+
+.check-card-text {
+  display: flex;
+  flex-direction: column;
+  line-height: 1.2;
+}
+
+.check-card-text small {
+  color: var(--text-muted);
+  font-size: 0.86rem;
+  margin-top: 2px;
+}
+
+.booking-toggle-btn {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-height: 62px;
+  padding: 10px 14px;
+  border: 2px solid var(--border-strong);
+  border-radius: var(--radius-sm);
+  background: #FFFFFF;
+  color: var(--text);
+  text-align: left;
+  cursor: pointer;
+  transition: background-color 0.15s ease, border-color 0.15s ease, color 0.15s ease;
+}
+
+.booking-toggle-icon {
+  width: 34px;
+  height: 34px;
+  flex-shrink: 0;
+  border-radius: 6px;
+  background: var(--surface-alt);
+  border: 2px solid var(--border-strong);
+  color: #003580;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  font-weight: 700;
+  font-size: 1.05rem;
+}
+
+.booking-toggle-text {
+  display: flex;
+  flex-direction: column;
+  line-height: 1.2;
+}
+
+.booking-toggle-text small {
+  color: var(--text-muted);
+  font-size: 0.86rem;
+  margin-top: 2px;
+}
+
+.booking-toggle-btn.is-active {
+  background: #003580;
+  border-color: #00224F;
+  color: #FFFFFF;
+}
+
+.booking-toggle-btn.is-active .booking-toggle-icon {
+  background: #FFFFFF;
+  border-color: #FFFFFF;
+  color: #003580;
+}
+
+.booking-toggle-btn.is-active .booking-toggle-text small {
+  color: #DBEAFE;
+}
+
+/* Selector de moneda */
+.currency-picker {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 6px;
+}
+
+.currency-option {
+  min-height: 46px;
+  padding: 8px 6px;
+  border: 2px solid var(--border-strong);
+  border-radius: var(--radius-sm);
+  background: #FFFFFF;
+  color: var(--text);
+  font-weight: 700;
+  font-size: 0.9rem;
+  cursor: pointer;
+  text-align: center;
+}
+
+.currency-option.selected {
+  background: var(--negro);
+  border-color: var(--negro);
+  color: #FFFFFF;
+}
+
+.money-input {
+  letter-spacing: 0.02em;
+}
+
+/* Extra por mascota en Precios */
+.pet-config-box {
+  border: 2px solid #D97706;
+  background: #FFFBEB;
+  border-radius: var(--radius-sm);
+  padding: 12px;
+  margin-top: 4px;
+}
+
+/* Tarjetas de Descuentos claras y accesibles */
+.discount-section-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 10px;
+  margin-bottom: 12px;
+  flex-wrap: wrap;
+}
+
+.discount-card {
+  border: 2px solid var(--border);
+  border-radius: var(--radius-sm);
+  padding: 14px;
+  margin-bottom: 12px;
+  background: #FAF9F6;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.discount-card.is-active {
+  border-color: var(--oliva);
+  background: #F4F8F0;
+}
+
+.discount-card.is-inactive {
+  opacity: 0.78;
+  background: #F2F0EC;
+}
+
+.discount-card-top {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.discount-summary {
+  font-size: 1.06rem;
+  font-weight: 700;
+  color: var(--negro);
+  flex: 1;
+  min-width: 200px;
+}
+
+.discount-toggle-pill {
+  min-height: 44px;
+  padding: 8px 16px;
+  border-radius: 999px;
+  border: 2px solid transparent;
+  font-weight: 700;
+  font-size: 0.96rem;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.discount-toggle-pill.on {
+  background: var(--oliva);
+  border-color: var(--oliva-dark);
+  color: #FFFFFF;
+}
+
+.discount-toggle-pill.off {
+  background: #FFFFFF;
+  border-color: var(--border-strong);
+  color: var(--text-muted);
+}
+
+.discount-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+}
+
+.discount-field {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-weight: 700;
+  font-size: 0.96rem;
+}
+
+.discount-num-input {
+  width: 82px;
+  min-height: 44px;
+  padding: 6px 8px;
+  text-align: center;
+}
+
+.discount-op-select {
+  width: auto;
+  min-height: 44px;
+  padding: 6px 10px;
+}
+
+.discount-del-btn {
+  min-height: 44px;
+  padding: 8px 14px;
+  margin-left: auto;
+}
+
+/* Totales por moneda y acciones en Reservas */
+.currency-totals-block.has-divider {
+  margin-top: 10px;
+  padding-top: 10px;
+  border-top: 1.5px solid var(--border-strong);
+}
+
+.currency-totals-heading {
+  font-weight: 700;
+  color: var(--negro);
+  margin-bottom: 4px;
+}
+
+.db-card-actions-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 4px;
+}
+
+.discreet-backup-bar {
+  margin-top: 22px;
+  padding-top: 14px;
+  border-top: 1px solid var(--border);
+  text-align: center;
+}
+
+.discreet-backup-btn {
+  background: transparent;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-sm);
+  color: var(--text-muted);
+  padding: 8px 14px;
+  font-size: 0.88rem;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.discreet-backup-btn:hover {
+  background: var(--surface-alt);
+  color: var(--text);
+}
+
+/* Modal de Reserva Guardada + Confeti */
+.success-modal-panel {
+  max-width: 460px;
+  border-top: 6px solid var(--oliva);
+}
+
+.success-modal-body {
+  padding: 28px 22px 22px;
+  text-align: center;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 12px;
+}
+
+.success-check-circle {
+  width: 72px;
+  height: 72px;
+  border-radius: 50%;
+  background: var(--oliva);
+  color: #FFFFFF;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 2.4rem;
+  font-weight: 700;
+  box-shadow: 0 6px 18px rgba(75, 92, 60, 0.28);
+}
+
+.success-title {
+  margin: 0;
+  font-family: var(--font-serif);
+  font-size: 1.6rem;
+  color: var(--negro);
+}
+
+.success-code-badge {
+  display: inline-block;
+  padding: 6px 18px;
+  border-radius: 999px;
+  background: var(--terracota-soft);
+  border: 2px solid var(--terracota);
+  color: var(--terracota-dark);
+  font-weight: 700;
+  font-size: 1.15rem;
+  letter-spacing: 0.04em;
+}
+
+.success-summary-line {
+  margin: 0;
+  font-size: 1.02rem;
+  color: var(--text);
+  line-height: 1.5;
+}
+
+.success-actions {
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin-top: 6px;
+}
+
+.btn-lg {
+  min-height: 54px;
+  font-size: 1.06rem;
+}
+
+.confetti-canvas {
+  position: fixed;
+  inset: 0;
+  pointer-events: none;
+  z-index: 250;
+}
+
+/* Navegación móvil inferior (4 botones) */
 .mobile-bottom-nav {
   position: fixed;
   bottom: 0;
@@ -995,7 +1495,7 @@ button, input, select, textarea {
   background: var(--negro);
   border-top: 3px solid var(--terracota);
   display: grid;
-  grid-template-columns: repeat(5, 1fr);
+  grid-template-columns: repeat(4, 1fr);
   padding-bottom: var(--safe-bottom);
 }
 
